@@ -1,0 +1,32 @@
+[package]
+name = "reisland"
+version = "0.1.0-alpha"
+edition = "2024"
+rust-version = "1.88"
+description = "ReIsland — Dynamic Island workspace, clock, and Quick Settings widget for Linux Wayland"
+license = "GPL-3.0-only"
+
+[dependencies]
+hyper = { version = "0.14", features = ["client", "server", "http1", "stream", "runtime"] }
+tokio = { version = "1", features = ["fs", "net", "rt", "macros", "sync", "time", "io-util"] }
+tokio-native-tls = "0.3"
+openssl = "0.10"
+socket2 = "0.5"
+nix = { version = "0.30", features = ["net"] }
+tempfile = "3"
+form_urlencoded = "1"
+anyhow = "1"
+gtk = { version = "0.18.2", features = ["v3_24"] }
+gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }
+libc = "0.2"
+pangocairo = "0.18"
+reko-lib = { git = "https://github.com/RekoSK/ReLib", rev = "013d27c603480bdeb32777799187f6114cf909fa", features = ["island-peer", "notification-history", "snake-progress"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
