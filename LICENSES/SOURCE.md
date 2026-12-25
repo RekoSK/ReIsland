@@ -1,6 +1,6 @@
-# Source for ReIsland v0.1.0-alpha
+# Source for ReIsland v1.0.0
 
-Download the [application source](https://github.com/RekoSK/ReIsland/archive/refs/tags/v0.1.0-alpha.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/ReIsland/blob/v0.1.0-alpha/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 1.1.0](https://github.com/RekoSK/ReLib/archive/013d27c603480bdeb32777799187f6114cf909fa.tar.gz).
+Download the [application source](https://github.com/RekoSK/ReIsland/archive/refs/tags/v1.0.0.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/ReIsland/blob/v1.0.0/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 2.0.0](https://github.com/RekoSK/ReLib/archive/264ac6315c55076b27840f5f0798aa854e848910.tar.gz).
 
 Install Rust and Cargo, pkg-config, a C compiler and the development files for GTK 3, gtk-layer-shell and Wayland, plus OpenSSL 3 headers and libraries. Run these commands from the extracted directory.
 
@@ -14,7 +14,7 @@ Cargo downloads the exact sources to `registry/src` and `git/checkouts` under `$
 
 ## Build the packages
 
-Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/ReIsland/blob/v0.1.0-alpha/README.md) for runtime dependencies and installation.
+Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/ReIsland/blob/v1.0.0/README.md) for runtime dependencies and installation.
 
 On Arch Linux with `openssl-3` installed alongside a newer OpenSSL, set `OPENSSL_INCLUDE_DIR=/usr/include/openssl-3`, `OPENSSL_LIB_DIR=/usr/lib/openssl-3` and `OPENSSL_STATIC=0` in the build environment. The packaging script checks for dynamic linkage to OpenSSL 3.
 

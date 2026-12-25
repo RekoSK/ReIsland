@@ -31,11 +31,13 @@ use crate::morph_ipc::{HandoffCallbacks, HandoffSession};
 use crate::motion::ControlId;
 use crate::status::{
     pill_audio_output, pill_brightness, pill_clipboard, pill_keyboard_brightness, pill_monitor,
-    pill_power_profile, pill_usb, pill_volume, StatusController, StatusPill, SystemEventTracker,
+    pill_power_profile, pill_usb, pill_volume, PowerProfile, StatusController, StatusPill,
+    SystemEventTracker,
 };
 use crate::system::{
-    launch_recircles_menu, poll_battery_wifi_bt, read_battery, read_initial_resources,
-    summarize_notifications, BatteryStatus, BluetoothStatus, Radio, ResourceSampler, ResourceUsage,
+    launch_recircles_menu, poll_battery_wifi_bt, read_battery, read_initial_power_profile,
+    read_initial_resources, read_power_profile, set_power_profile, summarize_notifications,
+    BatteryStatus, BluetoothStatus, PowerProfileStatus, Radio, ResourceSampler, ResourceUsage,
     SystemSnapshot, WifiStatus,
 };
 use crate::tray::{TrayItem, TrayMenuPage, TrayWatcher};
@@ -88,6 +90,7 @@ const CPU_WARMUP_DELAY: Duration = Duration::from_millis(250);
 
 enum PollerCommand {
     ToggleRadio(Radio),
+    SetPowerProfile(PowerProfile),
     SetExpanded(bool),
     RefreshRadios,
     RefreshBattery,
@@ -97,8 +100,10 @@ struct PollerUpdate {
     battery: BatteryStatus,
     wifi: WifiStatus,
     bluetooth: BluetoothStatus,
+    power_profile: PowerProfileStatus,
     resources: ResourceUsage,
     error: Option<(Radio, String)>,
+    power_profile_error: Option<String>,
 }
 
 struct SystemPoller {
@@ -115,22 +120,31 @@ impl SystemPoller {
             .spawn(move || {
                 let mut expanded = false;
                 let mut sampler = ResourceSampler::new(Instant::now());
-                let (mut battery, mut wifi, mut bluetooth) = poll_battery_wifi_bt();
+                let (mut battery, mut wifi, mut bluetooth, mut power_profile) =
+                    poll_battery_wifi_bt();
                 let now = Instant::now();
-                let (mut resources, _) = sampler.sample(now, STORAGE_POLL_TTL);
+                let (mut resources, _) = sampler.sample(now, STORAGE_POLL_TTL, false);
 
                 let mut last_radio_batt = now;
                 let mut last_resources = now;
                 let mut cpu_warmup_due: Option<Instant> = None;
 
-                let mut last_sent = (battery.clone(), wifi.clone(), bluetooth.clone(), resources);
+                let mut last_sent = (
+                    battery.clone(),
+                    wifi.clone(),
+                    bluetooth.clone(),
+                    power_profile.clone(),
+                    resources,
+                );
                 if tx
                     .send(PollerUpdate {
                         battery: battery.clone(),
                         wifi: wifi.clone(),
                         bluetooth: bluetooth.clone(),
+                        power_profile: power_profile.clone(),
                         resources,
                         error: None,
+                        power_profile_error: None,
                     })
                     .is_err()
                 {
@@ -159,14 +173,30 @@ impl SystemPoller {
                     let wait = next_wake.saturating_duration_since(now);
 
                     let mut error = None;
+                    let mut power_profile_error = None;
                     let mut force_radio_poll = false;
                     let mut force_battery_poll = false;
+                    let mut force_power_profile_poll = false;
+                    let mut set_profile_ok: Option<PowerProfile> = None;
                     let mut expanded_opened = false;
 
                     let mut handle_cmd = |command: PollerCommand| match command {
                         PollerCommand::ToggleRadio(radio) => {
                             error = radio.toggle().err().map(|message| (radio, message));
                             force_radio_poll = true;
+                        }
+                        PollerCommand::SetPowerProfile(profile) => {
+                            match set_power_profile(profile) {
+                                Ok(()) => {
+                                    power_profile_error = None;
+                                    set_profile_ok = Some(profile);
+                                }
+                                Err(message) => {
+                                    power_profile_error = Some(message);
+                                    set_profile_ok = None;
+                                }
+                            }
+                            force_power_profile_poll = true;
                         }
                         PollerCommand::SetExpanded(next_expanded) => {
                             if next_expanded != expanded {
@@ -201,19 +231,31 @@ impl SystemPoller {
                     let mut push_update = |battery: &BatteryStatus,
                                            wifi: &WifiStatus,
                                            bluetooth: &BluetoothStatus,
+                                           power_profile: &PowerProfileStatus,
                                            resources: ResourceUsage,
-                                           error: Option<(Radio, String)>|
+                                           error: Option<(Radio, String)>,
+                                           power_profile_error: Option<String>|
                      -> bool {
-                        let current =
-                            (battery.clone(), wifi.clone(), bluetooth.clone(), resources);
-                        if error.is_some() || current != last_sent {
+                        let current = (
+                            battery.clone(),
+                            wifi.clone(),
+                            bluetooth.clone(),
+                            power_profile.clone(),
+                            resources,
+                        );
+                        if error.is_some()
+                            || power_profile_error.is_some()
+                            || current != last_sent
+                        {
                             last_sent = current;
                             tx.send(PollerUpdate {
                                 battery: battery.clone(),
                                 wifi: wifi.clone(),
                                 bluetooth: bluetooth.clone(),
+                                power_profile: power_profile.clone(),
                                 resources,
                                 error,
+                                power_profile_error,
                             })
                             .is_ok()
                         } else {
@@ -224,19 +266,19 @@ impl SystemPoller {
                     if expanded {
                         if cpu_warmup_due.is_some_and(|due| now >= due) {
                             cpu_warmup_due = None;
-                            resources = sampler.sample_cpu_only(now);
+                            resources = sampler.sample_warmup(now);
                             last_resources = now;
                         } else if expanded_opened
                             || now.saturating_duration_since(last_resources)
                                 >= RESOURCE_POLL_EXPANDED
                         {
-                            // Refresh storage immediately on menu open; reuse TTL during periodic ticks.
+                            // Refresh storage and GPU inventory immediately on menu open; reuse TTL during periodic ticks.
                             let storage_ttl = if expanded_opened {
                                 Duration::ZERO
                             } else {
                                 STORAGE_POLL_TTL
                             };
-                            let (next_res, needs_warmup) = sampler.sample(now, storage_ttl);
+                            let (next_res, needs_warmup) = sampler.sample(now, storage_ttl, true);
                             resources = next_res;
                             last_resources = now;
                             if needs_warmup {
@@ -245,7 +287,15 @@ impl SystemPoller {
                             if expanded_opened {
                                 battery = read_battery();
                                 // Push fast sysfs/proc/statvfs telemetry immediately before any nmcli/bluetoothctl subprocesses.
-                                if !push_update(&battery, &wifi, &bluetooth, resources, None) {
+                                if !push_update(
+                                    &battery,
+                                    &wifi,
+                                    &bluetooth,
+                                    &power_profile,
+                                    resources,
+                                    None,
+                                    None,
+                                ) {
                                     return;
                                 }
                             }
@@ -254,7 +304,7 @@ impl SystemPoller {
                         >= RESOURCE_POLL_COLLAPSED
                     {
                         // Lightweight `/proc` + `hwmon` sample while collapsed for thermal/memory spike detection.
-                        let (next_res, _) = sampler.sample(now, STORAGE_POLL_TTL);
+                        let (next_res, _) = sampler.sample(now, STORAGE_POLL_TTL, false);
                         resources = next_res;
                         last_resources = now;
                     }
@@ -274,14 +324,30 @@ impl SystemPoller {
                         || refresh_radios_on_open
                         || now.saturating_duration_since(last_radio_batt) >= radio_interval
                     {
-                        let (b, w, bt) = poll_battery_wifi_bt();
+                        let (b, w, bt, pp) = poll_battery_wifi_bt();
                         battery = b;
                         wifi = w;
                         bluetooth = bt;
+                        power_profile = pp;
                         last_radio_batt = Instant::now();
+                    } else if force_power_profile_poll {
+                        power_profile = read_power_profile();
+                    }
+                    if let Some(prof) = set_profile_ok
+                        && power_profile.active.is_none()
+                    {
+                        power_profile.apply_active(prof);
                     }
 
-                    if !push_update(&battery, &wifi, &bluetooth, resources, error) {
+                    if !push_update(
+                        &battery,
+                        &wifi,
+                        &bluetooth,
+                        &power_profile,
+                        resources,
+                        error,
+                        power_profile_error,
+                    ) {
                         return;
                     }
                 }
@@ -298,6 +364,12 @@ impl SystemPoller {
 
     fn toggle_radio(&self, radio: Radio) -> bool {
         self.cmd.send(PollerCommand::ToggleRadio(radio)).is_ok()
+    }
+
+    fn set_power_profile(&self, profile: PowerProfile) -> bool {
+        self.cmd
+            .send(PollerCommand::SetPowerProfile(profile))
+            .is_ok()
     }
 
     fn set_expanded(&self, expanded: bool) {
@@ -393,6 +465,49 @@ impl App {
                     .is_some_and(|poller| poller.toggle_radio(radio))
                 {
                     self.show_radio_error(radio, String::from("Radio control unavailable"));
+                }
+            }
+            Input::SetPowerProfile(profile) => {
+                self.island.clear_power_profile_error();
+                if self.demo {
+                    let snapshot = {
+                        let mut system = self.system.borrow_mut();
+                        system.set_demo_power_profile(profile);
+                        system.clone()
+                    };
+                    self.island.set_system(snapshot);
+                    self.push_status(pill_power_profile(profile));
+                } else {
+                    let already_active = {
+                        let sys = self.system.borrow();
+                        sys.power_profile.available && sys.power_profile.active == Some(profile)
+                    };
+                    if already_active {
+                        return;
+                    }
+                    let optimistic = {
+                        let mut sys = self.system.borrow_mut();
+                        if sys.power_profile.available {
+                            sys.power_profile.active = Some(profile);
+                            Some(sys.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snapshot) = optimistic {
+                        self.island.set_system(snapshot);
+                    }
+                    if !self
+                        .system_poller
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|poller| poller.set_power_profile(profile))
+                    {
+                        self.island.show_inline_error(
+                            ControlId::PowerProfile(0),
+                            String::from("Power profiles unavailable"),
+                        );
+                    }
                 }
             }
             Input::ExpandedChanged(expanded) => {
@@ -709,7 +824,15 @@ impl App {
                     poller.refresh_battery();
                 }
             }
-            WatcherEvent::PowerProfile(profile) => self.push_status(pill_power_profile(profile)),
+            WatcherEvent::PowerProfile(profile) => {
+                let snapshot = {
+                    let mut sys = self.system.borrow_mut();
+                    sys.power_profile.apply_active(profile);
+                    sys.clone()
+                };
+                self.island.set_system(snapshot);
+                self.push_status(pill_power_profile(profile));
+            }
             WatcherEvent::Volume {
                 percent,
                 muted,
@@ -806,6 +929,7 @@ impl App {
         sys.battery = update.battery;
         sys.wifi = update.wifi;
         sys.bluetooth = update.bluetooth;
+        sys.power_profile = update.power_profile;
         sys.resources = update.resources;
         let snapshot = sys.clone();
         drop(sys);
@@ -813,6 +937,10 @@ impl App {
         self.apply_system_events(&snapshot);
         if let Some((radio, message)) = update.error {
             self.show_radio_error(radio, message);
+        }
+        if let Some(message) = update.power_profile_error {
+            self.island
+                .show_inline_error(ControlId::PowerProfile(0), message);
         }
     }
 
@@ -1044,6 +1172,7 @@ fn run_daemon(demo: bool, animation: bool) -> Result<()> {
     } else {
         SystemSnapshot {
             battery: system::read_battery(),
+            power_profile: read_initial_power_profile(),
             resources: read_initial_resources(),
             ..Default::default()
         }

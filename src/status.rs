@@ -183,12 +183,39 @@ pub enum PowerProfile {
 }
 
 impl PowerProfile {
+    /// Canonical left-to-right display order (lowest power -> highest performance).
+    pub const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "performance" => Some(Self::Performance),
             "balanced" | "balanced-performance" => Some(Self::Balanced),
             "power-saver" | "low-power" | "quiet" => Some(Self::PowerSaver),
             _ => None,
+        }
+    }
+
+    pub fn dbus_name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub fn asus_name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Quiet",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Power Saver",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
         }
     }
 }
@@ -1241,6 +1268,7 @@ mod tests {
             ram_percent: Some(50),
             storage_percent: Some(50),
             cpu_temp_c: Some(92),
+            ..ResourceUsage::default()
         };
         let d1 = tracker.update(&snap, t0 + Duration::from_secs(8));
         assert!(d1.push.is_empty());

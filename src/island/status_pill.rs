@@ -594,7 +594,7 @@ fn draw_kbd_light_icon(
     cr.restore()
 }
 
-fn draw_gauge_icon(
+pub(super) fn draw_gauge_icon(
     cr: &Context,
     cx: f64,
     cy: f64,
@@ -617,7 +617,7 @@ fn draw_gauge_icon(
     cr.restore()
 }
 
-fn draw_balanced_icon(
+pub(super) fn draw_balanced_icon(
     cr: &Context,
     cx: f64,
     cy: f64,
@@ -640,7 +640,7 @@ fn draw_balanced_icon(
     cr.restore()
 }
 
-fn draw_leaf_icon(
+pub(super) fn draw_leaf_icon(
     cr: &Context,
     cx: f64,
     cy: f64,
@@ -975,7 +975,6 @@ mod tests {
                     height: PILL_HEIGHT,
                     radius: PILL_HEIGHT * 0.5,
                     top_y: top,
-                    pop_scale: 1.0,
                     open: 1.0,
                 };
                 pose.draw_shell(&cr, cx, &palette, material, 0.0, 0.0, p.rim_tint(&palette, 1.0))

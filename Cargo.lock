@@ -888,7 +888,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "reisland"
-version = "0.1.0-alpha"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "form_urlencoded",
@@ -912,8 +912,8 @@ dependencies = [
 
 [[package]]
 name = "reko-lib"
-version = "1.1.0"
-source = "git+https://github.com/RekoSK/ReLib?rev=013d27c603480bdeb32777799187f6114cf909fa#013d27c603480bdeb32777799187f6114cf909fa"
+version = "2.0.0"
+source = "git+https://github.com/RekoSK/ReLib?rev=264ac6315c55076b27840f5f0798aa854e848910#264ac6315c55076b27840f5f0798aa854e848910"
 dependencies = [
  "gtk",
  "serde",

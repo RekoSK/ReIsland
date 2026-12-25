@@ -3,7 +3,7 @@
 //! with Hyprland workspace circles on the left, clock-to-number swap on switch,
 //! multi-island peer sync with JAMeWi & JANODI, and a baseline-clean Bento Quick Settings menu.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 use std::time::Duration;
@@ -19,28 +19,35 @@ use gtk::{gdk, glib};
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use reko_lib::appearance::{lerp_rgb, AppearanceConfig, Palette, Rgb};
 use reko_lib::island_peer::{IslandSlotState, PeerSlot};
+use reko_lib::lens::{self, Bead, Outline, SOFT_GLOSS};
+use reko_lib::silk_progress::{SilkBar, SilkFlow, SilkMotion};
 use reko_lib::wayland_blur::Blur;
 
+mod frame;
 mod status_pill;
 mod transfer;
 mod tray;
+use frame::{append_moving_blur, content_alpha, painted_bounds, Card, Cards, Changes, Frame};
 use status_pill::StatusPanel;
 use transfer::TransferPanel;
 use tray::TrayPanel;
 use crate::localsend::{Peer, Transfer};
-use crate::status::{bt_battery_color, is_bt_low_battery, StatusPill};
+use crate::status::{bt_battery_color, is_bt_low_battery, PowerProfile, StatusAccent, StatusPill};
 use crate::tray::{TrayItem, TrayMenuPage};
 use crate::hyprland::WorkspaceState;
 use crate::inhibit::IdleInhibitor;
 use crate::morph_ipc::{MorphRect, RevealAck};
 use crate::motion::{
-    color, lerp, rounded_rect, smoothstep, workspace_capsule_width, ControlId, Material, Motion,
+    color, lerp, press_scale, rounded_rect, smoothstep, workspace_capsule_width, ControlId, Material, Motion,
     ShellPose, CIRCLE_SIZE, EXPANDED_WIDTH, ISLAND_GAP, MAX_EXPANDED_HEIGHT, PILL_HEIGHT,
     SURFACE_TOP, UNDER_MINIMIZED_TOP, WS_DOT_STEP,
 };
 #[cfg(test)]
 use crate::motion::EXPANDED_HEIGHT;
-use crate::system::{BatteryKind, BluetoothDeviceKind, Radio, ResourceUsage, SystemSnapshot};
+use crate::system::{
+    BatteryKind, BatteryStatus, BluetoothDeviceKind, FanSpeed, PowerProfileStatus, Radio,
+    ResourceUsage, SystemSnapshot,
+};
 
 const SHADOW_GUTTER: f64 = 16.0;
 const MAX_SURFACE_LOGICAL_H: f64 = MAX_EXPANDED_HEIGHT + UNDER_MINIMIZED_TOP + 12.0;
@@ -57,7 +64,12 @@ const SEND_H: f64 = 54.0;
 const ROW2_Y: f64 = SEND_Y + SEND_H + CARD_GAP;
 const ROW2_H: f64 = 78.0;
 const ROW3_Y: f64 = ROW2_Y + ROW2_H + CARD_GAP; // 272.0
-const ROW3_H: f64 = 86.0;
+const ROW3_H: f64 = 156.0;
+
+const POWER_TRACK_OFFSET_Y: f64 = 35.0;
+const POWER_TRACK_H: f64 = 31.0;
+const POWER_TRACK_PAD: f64 = 2.5;
+const POWER_SEG_GAP: f64 = 2.0;
 
 const PIN_BTN_SIZE: f64 = 26.0;
 const PIN_BTN_X: f64 = EXPANDED_WIDTH - SIDE_PAD - PIN_BTN_SIZE;
@@ -80,6 +92,7 @@ pub enum Input {
     Decide(String, bool),
     ToggleCaffeine,
     ToggleRadio(Radio),
+    SetPowerProfile(PowerProfile),
     LaunchReCircles(&'static str, ControlId),
     OpenPowerMenu,
     TrayActivate(String, i32, i32),
@@ -197,7 +210,38 @@ struct IslandData {
     transfer: TransferPanel,
     status: StatusPanel,
     tray: TrayPanel,
+    charge: SilkMotion,
     inline_error: Option<(ControlId, String)>,
+    changes: Changes,
+}
+
+impl IslandData {
+    /// Follow the battery with the menu's charge meter. The ribbons run while charging and drift
+    /// while full on the charger. Reduced motion or high contrast keeps the flat bar.
+    fn sync_charge(&mut self, flags: AppearanceFlags, visible: bool) {
+        let battery = &self.system.battery;
+        let flow = match battery.kind {
+            _ if !flags.animate || flags.high_contrast => SilkFlow::Flat,
+            BatteryKind::Charging => SilkFlow::Running,
+            BatteryKind::Full => SilkFlow::Drifting,
+            _ => SilkFlow::Flat,
+        };
+        self.charge
+            .retarget(battery_fraction(battery), flow, visible && flags.animate);
+    }
+
+    /// The tray menu and the device picker replace the cards, including the battery strip.
+    fn cards_visible(&self) -> bool {
+        self.tray.menu_blend.value < 0.996 && self.transfer.menu_blend.value < 0.996
+    }
+}
+
+fn battery_fraction(battery: &BatteryStatus) -> f64 {
+    if battery.present {
+        f64::from(battery.percent.min(100)) / 100.0
+    } else {
+        1.0
+    }
 }
 
 pub struct Island {
@@ -211,6 +255,7 @@ pub struct Island {
     eff_scale: Cell<f64>,
     data: RefCell<IslandData>,
     motion: RefCell<Motion>,
+    cards: RefCell<Cards>,
     last_emitted_slot: Cell<IslandSlotState>,
     last_emitted_expanded: Cell<bool>,
     blur: RefCell<Option<Option<Blur>>>,
@@ -291,7 +336,7 @@ impl Island {
         let ws_pill_width = compute_ws_pill_width(vis_ids.len(), ws_label_w, false);
         let shown_at_us = glib::monotonic_time().max(1) as u64;
 
-        let motion = Motion::new(
+        let mut motion = Motion::new(
             clock_pill_width,
             ws_pill_width,
             &vis_ids,
@@ -299,7 +344,8 @@ impl Island {
             shown_at_us,
             flags.animate,
         );
-        let data = IslandData {
+        let _ = motion.set_power_profile_index(system.power_profile.active_index(), false);
+        let mut data = IslandData {
             workspaces,
             system,
             caffeine_active: false,
@@ -313,8 +359,11 @@ impl Island {
             transfer: TransferPanel::default(),
             status: StatusPanel::default(),
             tray: TrayPanel::default(),
+            charge: SilkMotion::default(),
             inline_error: None,
+            changes: Changes::default(),
         };
+        data.sync_charge(flags, false);
 
         let island = Rc::new(Self {
             window,
@@ -327,6 +376,7 @@ impl Island {
             eff_scale: Cell::new(1.0),
             data: RefCell::new(data),
             motion: RefCell::new(motion),
+            cards: RefCell::default(),
             last_emitted_slot: Cell::new(IslandSlotState::HIDDEN),
             last_emitted_expanded: Cell::new(false),
             blur: RefCell::new(None),
@@ -365,6 +415,15 @@ impl Island {
         self.sync_surface_and_redraw(moving);
     }
 
+    /// Change the island's data. `cards` are the parts of the menu that show the change.
+    fn edit(&self, cards: &[Card]) -> RefMut<'_, IslandData> {
+        let mut data = self.data.borrow_mut();
+        for card in cards {
+            data.changes.mark(*card);
+        }
+        data
+    }
+
     fn notify_slot_if_changed(&self) {
         let (next, expanded) = {
             let m = self.motion.borrow();
@@ -390,12 +449,13 @@ impl Island {
         self.update_surface_metrics();
 
         let (clock_w, ws_w) = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&Card::ALL);
             data.clock_only_w = measure_clock_only_width(&font_name);
             data.ws_label_w = measure_ws_label_width(&font_name);
             data.battery_pct_w =
                 measure_text_width(&font_name, 12.0, Weight::Semibold, "100%").ceil() + 2.0;
             let count = visible_workspaces(&data.workspaces).len();
+            data.sync_charge(flags, false);
             data.clock_pill_width = compact_pill_width(&data, &font_name);
             data.ws_pill_width =
                 compute_ws_pill_width(count, data.ws_label_w, data.caffeine_active);
@@ -414,7 +474,7 @@ impl Island {
 
     pub fn set_transfer(self: &Rc<Self>, transfer: Option<Transfer>) {
         let animate = self.flags.get().animate;
-        let mut data = self.data.borrow_mut();
+        let mut data = self.edit(&[Card::Send]);
         if data.transfer.active() == transfer.as_ref() {
             return;
         }
@@ -441,7 +501,7 @@ impl Island {
 
     pub fn set_status_pill(self: &Rc<Self>, pill: Option<StatusPill>) {
         let animate = self.flags.get().animate;
-        let mut data = self.data.borrow_mut();
+        let mut data = self.edit(&[]);
         if data.status.active() == pill.as_ref() {
             return;
         }
@@ -465,7 +525,7 @@ impl Island {
 
     pub fn show_devices(self: &Rc<Self>, peers: Vec<Peer>) {
         let animate = self.flags.get().animate;
-        let mut data = self.data.borrow_mut();
+        let mut data = self.edit(&[Card::Send]);
         if data.transfer.active().is_some() {
             return;
         }
@@ -490,7 +550,7 @@ impl Island {
     pub fn set_tray_items(self: &Rc<Self>, items: Vec<TrayItem>) {
         let animate = self.flags.get().animate;
         let target_h = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[Card::Tray]);
             data.tray.set_items(items, animate);
             data.tray.expanded_height(data.transfer.page.is_some())
         };
@@ -504,7 +564,7 @@ impl Island {
     pub fn open_tray_menu(self: &Rc<Self>, page: TrayMenuPage, push_submenu: bool) {
         let animate = self.flags.get().animate;
         let target_h = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[Card::Tray]);
             data.transfer.set_page(None, animate);
             data.tray.open_menu_page(page, push_submenu, animate);
             data.tray.expanded_height(false)
@@ -517,13 +577,19 @@ impl Island {
         self.sync_surface_and_redraw(animate || h_moving);
     }
 
+    fn step_tray_menu(self: &Rc<Self>, delta: isize) {
+        let animate = self.flags.get().animate;
+        let stepped = self.edit(&[]).tray.step_menu_page(delta, animate);
+        self.sync_surface_and_redraw(stepped && animate);
+    }
+
     pub fn show_tray_error(self: &Rc<Self>, message: String) {
         if let Some(prev) = self.tray_error_timer.borrow_mut().take() {
             prev.remove();
         }
         let animate = self.flags.get().animate;
         let target_h = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[Card::Tray]);
             data.tray.error = Some(message);
             data.tray.expanded_height(data.transfer.page.is_some())
         };
@@ -539,7 +605,7 @@ impl Island {
                 island.tray_error_timer.borrow_mut().take();
                 let animate = island.flags.get().animate;
                 let target_h = {
-                    let mut data = island.data.borrow_mut();
+                    let mut data = island.edit(&[Card::Tray]);
                     data.tray.error = None;
                     data.tray.expanded_height(data.transfer.page.is_some())
                 };
@@ -556,7 +622,7 @@ impl Island {
     pub fn update_clock(self: &Rc<Self>) {
         let (clock_text, date_text) = current_clock_and_date();
         let changed = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[]);
             if data.clock_text == clock_text && data.date_text == date_text {
                 false
             } else {
@@ -573,7 +639,7 @@ impl Island {
     pub fn set_workspaces(self: &Rc<Self>, next: WorkspaceState, flash_clock: bool) {
         let animate = self.flags.get().animate;
         let (prev_active, next_active, vis_ids, clock_w, ws_w) = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[]);
             let prev = data.workspaces.active;
             if data.workspaces == next {
                 return;
@@ -606,24 +672,61 @@ impl Island {
     }
 
     pub fn set_system(self: &Rc<Self>, next: SystemSnapshot) {
-        let changed = {
-            let mut data = self.data.borrow_mut();
+        let flags = self.flags.get();
+        let animate = flags.animate;
+        let body_visible = Self::body_visible(&self.motion.borrow());
+        let (changed, card_only, next_power_idx) = {
+            let mut data = self.edit(&[]);
             if data.system == next {
-                false
+                (false, false, None)
             } else {
+                // Battery and resource polls arrive while the menu is open. They touch one card.
+                let wifi_changed = data.system.wifi != next.wifi;
+                let bluetooth_changed = data.system.bluetooth != next.bluetooth;
+                let notifications_changed = data.system.notifications != next.notifications;
+                let card_only = !(wifi_changed || bluetooth_changed || notifications_changed);
+                let power_changed = data.system.power_profile != next.power_profile;
+                for (card, changed) in [
+                    (Card::Wifi, wifi_changed),
+                    (Card::Bluetooth, bluetooth_changed),
+                    (Card::Notifications, notifications_changed),
+                    (Card::Battery, true),
+                ] {
+                    if changed {
+                        data.changes.mark(card);
+                    }
+                }
+                let idx = next.power_profile.active_index();
+                let battery_changed = data.system.battery != next.battery;
                 data.system = next;
-                true
+                if battery_changed {
+                    let visible = body_visible && data.cards_visible();
+                    data.sync_charge(flags, visible);
+                }
+                (true, card_only, power_changed.then_some(idx))
             }
         };
-        if changed {
-            self.queue_island_draw();
+        if let Some(idx) = next_power_idx {
+            let moving = self
+                .motion
+                .borrow_mut()
+                .set_power_profile_index(idx, animate);
+            self.sync_surface_and_redraw(moving);
+        } else if changed {
+            if card_only {
+                self.queue_battery_card_draw();
+            } else {
+                self.queue_island_draw();
+            }
+            // Plugging in or out starts the charge meter's own animation.
+            self.start_ticking(false);
         }
     }
 
     pub fn set_caffeine(self: &Rc<Self>, active: bool) {
         let animate = self.flags.get().animate;
         let (clock_w, ws_w) = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[Card::Caffeine]);
             data.caffeine_active = active;
             let count = visible_workspaces(&data.workspaces).len();
             let font = self.font_family.borrow();
@@ -648,18 +751,34 @@ impl Island {
         if let Some(prev) = self.error_timer.borrow_mut().take() {
             prev.remove();
         }
-        self.data.borrow_mut().inline_error = Some((control, message));
+        self.edit(&Card::ALL).inline_error = Some((control, message));
         self.queue_island_draw();
 
         let weak = Rc::downgrade(self);
         let src = glib::timeout_add_local_once(Duration::from_millis(2_500), move || {
             if let Some(island) = weak.upgrade() {
                 island.error_timer.borrow_mut().take();
-                island.data.borrow_mut().inline_error = None;
+                island.edit(&Card::ALL).inline_error = None;
                 island.queue_island_draw();
             }
         });
         *self.error_timer.borrow_mut() = Some(src);
+    }
+
+    pub fn clear_power_profile_error(&self) {
+        let mut data = self.edit(&Card::ALL);
+        if data
+            .inline_error
+            .as_ref()
+            .is_some_and(|(ctrl, _)| matches!(ctrl, ControlId::PowerProfile(_)))
+        {
+            data.inline_error = None;
+            drop(data);
+            if let Some(prev) = self.error_timer.borrow_mut().take() {
+                prev.remove();
+            }
+            self.queue_island_draw();
+        }
     }
 
     pub fn animations_enabled(&self) -> bool {
@@ -753,7 +872,7 @@ impl Island {
         self.middle_pressed.set(None);
         self.sync_cursor(false);
         let target_h = {
-            let mut data = self.data.borrow_mut();
+            let mut data = self.edit(&[Card::Tray]);
             data.tray.close_menu(false);
             data.tray.expanded_height(false)
         };
@@ -959,6 +1078,14 @@ impl Island {
             if rects.clipboard.contains(lx, ly, 0.0) {
                 return Some(ControlId::Clipboard);
             }
+            if let Some(hit) = hit_power_profile_switch(
+                rects.battery,
+                data.system.power_profile.profiles.len(),
+                lx,
+                ly,
+            ) {
+                return Some(hit);
+            }
             if let Some(hit) = data.tray.hit_strip(lx, ly) {
                 return Some(hit);
             }
@@ -968,7 +1095,14 @@ impl Island {
     }
 
     fn is_clickable(&self, ctrl: Option<ControlId>) -> bool {
-        ctrl.is_some()
+        match ctrl {
+            Some(ControlId::PowerProfile(idx)) => {
+                let data = self.data.borrow();
+                let pp = &data.system.power_profile;
+                !pp.available || pp.active_index() != Some(idx)
+            }
+            other => other.is_some(),
+        }
     }
 
     fn sync_accessible_description(&self, ctrl: Option<ControlId>) {
@@ -1018,6 +1152,19 @@ impl Island {
                 .unwrap_or_default(),
             Some(ControlId::Notifications) => String::from("Notifications — Open ReCircles menu"),
             Some(ControlId::Clipboard) => String::from("Clipboard — Open ReCircles menu"),
+            Some(ControlId::PowerProfile(idx)) => data
+                .system
+                .power_profile
+                .profiles
+                .get(idx)
+                .map(|&profile| {
+                    if data.system.power_profile.active == Some(profile) {
+                        format!("{} — Active power profile", profile.label())
+                    } else {
+                        format!("{} — Click to switch power profile", profile.label())
+                    }
+                })
+                .unwrap_or_else(|| String::from("Power profile")),
             Some(ControlId::TrayItem(idx)) => data
                 .tray
                 .items
@@ -1056,9 +1203,13 @@ impl Island {
             clock: String,
             batt_pct: u8,
             batt_detail: String,
+            power_profile: Option<PowerProfile>,
             cpu: Option<u8>,
             ram: Option<u8>,
             storage: Option<u8>,
+            cpu_temp: Option<u8>,
+            gpu: Option<u8>,
+            fan: Option<FanSpeed>,
         }
         thread_local! {
             static ACC_DESC_MEMO: RefCell<std::collections::HashMap<usize, AccMemo>> =
@@ -1072,9 +1223,13 @@ impl Island {
             if entry.discovery == discovery_flag
                 && entry.ws_active == data.workspaces.active
                 && entry.batt_pct == data.system.battery.percent
+                && entry.power_profile == data.system.power_profile.active
                 && entry.cpu == data.system.resources.cpu_percent
                 && entry.ram == data.system.resources.ram_percent
                 && entry.storage == data.system.resources.storage_percent
+                && entry.cpu_temp == data.system.resources.cpu_temp_c
+                && entry.gpu == data.system.resources.gpu_percent
+                && entry.fan == data.system.resources.fan_speed
                 && entry.clock == data.clock_text
                 && entry.batt_detail == data.system.battery.detail
             {
@@ -1083,9 +1238,13 @@ impl Island {
                 entry.discovery = discovery_flag;
                 entry.ws_active = data.workspaces.active;
                 entry.batt_pct = data.system.battery.percent;
+                entry.power_profile = data.system.power_profile.active;
                 entry.cpu = data.system.resources.cpu_percent;
                 entry.ram = data.system.resources.ram_percent;
                 entry.storage = data.system.resources.storage_percent;
+                entry.cpu_temp = data.system.resources.cpu_temp_c;
+                entry.gpu = data.system.resources.gpu_percent;
+                entry.fan = data.system.resources.fan_speed;
                 entry.clock.clear();
                 entry.clock.push_str(&data.clock_text);
                 entry.batt_detail.clear();
@@ -1100,20 +1259,39 @@ impl Island {
             Some(p) => format!("{p}%"),
             None => String::from("unavailable"),
         };
+        let fmt_temp = |v: Option<u8>| match v {
+            Some(t) => format!("{t}°C"),
+            None => String::from("unavailable"),
+        };
+        let fmt_fan = |v: Option<FanSpeed>| match v {
+            Some(FanSpeed::Rpm { rpm, .. }) => format!("{rpm} RPM"),
+            Some(FanSpeed::Percent(p)) => format!("{p}%"),
+            None => String::from("unavailable"),
+        };
         let discovery = if discovery_flag {
             "Looking for nearby devices · "
         } else {
             ""
         };
+        let mode_str = data
+            .system
+            .power_profile
+            .active
+            .map(PowerProfile::label)
+            .unwrap_or("Unavailable");
         let desc = format!(
-            "{discovery}Workspace {} · {} · Battery {}% ({}) · CPU {} · RAM {} · Storage {}",
+            "{discovery}Workspace {} · {} · Battery {}% ({}) · Power {} · CPU {} · RAM {} · Storage {} · CPU Temp {} · GPU {} · Fan {}",
             data.workspaces.active,
             data.clock_text,
             data.system.battery.percent,
             data.system.battery.detail,
+            mode_str,
             fmt_opt(data.system.resources.cpu_percent),
             fmt_opt(data.system.resources.ram_percent),
             fmt_opt(data.system.resources.storage_percent),
+            fmt_temp(data.system.resources.cpu_temp_c),
+            fmt_opt(data.system.resources.gpu_percent),
+            fmt_fan(data.system.resources.fan_speed),
         );
         if accessible.description().as_deref() != Some(desc.as_str()) {
             accessible.set_description(&desc);
@@ -1163,7 +1341,7 @@ impl Island {
                     if !island.pointer_inside.get() && !island.pinned.get() {
                         let animate = island.flags.get().animate;
                         let target_h = {
-                            let mut data = island.data.borrow_mut();
+                            let mut data = island.edit(&[Card::Tray]);
                             data.tray.close_menu(animate);
                             data.tray.expanded_height(data.transfer.page.is_some())
                         };
@@ -1218,7 +1396,7 @@ impl Island {
             }
             ControlId::Recipient(i) => {
                 let animate = self.flags.get().animate;
-                let mut data = self.data.borrow_mut();
+                let mut data = self.edit(&[Card::Send]);
                 if let Some(p) = data.transfer.peers.get(i).cloned() {
                     data.transfer.set_page(None, animate);
                     let target_h = data.tray.expanded_height(false);
@@ -1230,7 +1408,7 @@ impl Island {
             ControlId::DevicesBack | ControlId::DevicesNext | ControlId::DevicesPrev => {
                 let animate = self.flags.get().animate;
                 let target_h = {
-                    let mut data = self.data.borrow_mut();
+                    let mut data = self.edit(&[Card::Send]);
                     let page = data.transfer.page.unwrap_or(0);
                     let next = match ctrl {
                         ControlId::DevicesNext => Some(page + 1),
@@ -1280,7 +1458,7 @@ impl Island {
                         });
                     } else {
                         let target_h = {
-                            let mut data = self.data.borrow_mut();
+                            let mut data = self.edit(&[Card::Tray]);
                             data.tray.close_menu(animate);
                             data.tray.expanded_height(data.transfer.page.is_some())
                         };
@@ -1299,7 +1477,7 @@ impl Island {
             ControlId::TrayMenuBack => {
                 let animate = self.flags.get().animate;
                 let target_h = {
-                    let mut data = self.data.borrow_mut();
+                    let mut data = self.edit(&[Card::Tray]);
                     data.tray.pop_menu(animate);
                     data.tray.expanded_height(data.transfer.page.is_some())
                 };
@@ -1310,12 +1488,10 @@ impl Island {
                 self.sync_surface_and_redraw(animate || h_moving);
             }
             ControlId::TrayMenuPrev => {
-                self.data.borrow_mut().tray.step_menu_page(-1);
-                self.queue_island_draw();
+                self.step_tray_menu(-1);
             }
             ControlId::TrayMenuNext => {
-                self.data.borrow_mut().tray.step_menu_page(1);
-                self.queue_island_draw();
+                self.step_tray_menu(1);
             }
             ControlId::Caffeine => {
                 (self.input)(Input::ToggleCaffeine);
@@ -1334,6 +1510,19 @@ impl Island {
             }
             ControlId::Clipboard => {
                 (self.input)(Input::LaunchReCircles("clipboard", ControlId::Clipboard));
+            }
+            ControlId::PowerProfile(idx) => {
+                let profile = self
+                    .data
+                    .borrow()
+                    .system
+                    .power_profile
+                    .profiles
+                    .get(idx)
+                    .copied();
+                if let Some(profile) = profile {
+                    (self.input)(Input::SetPowerProfile(profile));
+                }
             }
         }
     }
@@ -1432,8 +1621,8 @@ impl Island {
                 island.sync_cursor(false);
                 let animate = island.flags.get().animate;
                 let mut m = island.motion.borrow_mut();
-                m.set_pressed(None);
-                let moving = m.set_hovered(false, None, animate);
+                let released = m.set_pressed(None);
+                let moving = m.set_hovered(false, None, animate) || released;
                 drop(m);
                 island.sync_surface_and_redraw(moving);
             }
@@ -1466,6 +1655,7 @@ impl Island {
                 let hit = island.hit_control(pos);
                 if island.motion.borrow_mut().set_pressed(hit) {
                     island.queue_island_draw();
+                    island.start_ticking(true);
                 }
             }
             glib::Propagation::Stop
@@ -1541,6 +1731,7 @@ impl Island {
                 let hit = island.hit_control(pos);
                 let was_pressed = island.motion.borrow_mut().take_pressed();
                 island.queue_island_draw();
+                island.start_ticking(true);
                 if let Some(ctrl) = was_pressed {
                     if Some(ctrl) == hit {
                         island.activate_control(ctrl);
@@ -1636,19 +1827,24 @@ impl Island {
         gdk_win.input_shape_combine_region(&region, 0, 0);
     }
 
-    fn pose_widget_rect(pose: &crate::motion::ShellPose, surface_w: i32, surface_h: i32, scale: f64) -> Option<(i32, i32, i32, i32)> {
-        if pose.open <= 0.002 || surface_w <= 0 || surface_h <= 0 || !scale.is_finite() || scale <= 0.0 {
+    /// Widget pixels the island can touch.
+    fn painted_widget_rect(
+        motion: &Motion,
+        surface_w: i32,
+        surface_h: i32,
+        scale: f64,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if motion.pose().open <= 0.002
+            || surface_w <= 0
+            || surface_h <= 0
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
             return None;
         }
-        let cx = f64::from(surface_w) * 0.5 + pose.x_offset * scale;
-        let w = pose.width * scale;
-        let h = pose.height * scale;
-        let top = pose.top_y * scale;
-        let pad = (24.0 * scale).ceil();
-        let x0 = (cx - w * 0.5 - pad).floor() as i32;
-        let y0 = (top - pad).floor() as i32;
-        let x1 = (cx + w * 0.5 + pad).ceil() as i32;
-        let y1 = (top + h + pad).ceil() as i32;
+        let bounds = painted_bounds(motion, f64::from(surface_w) / scale * 0.5);
+        let (x0, y0, x1, y1) = widget_area(bounds, scale);
+        let (x0, y0, x1, y1) = (x0 - 1, y0 - 1, x1 + 1, y1 + 1);
         let cx0 = x0.clamp(0, surface_w);
         let cy0 = y0.clamp(0, surface_h);
         let cx1 = x1.clamp(0, surface_w);
@@ -1663,9 +1859,8 @@ impl Island {
             self.canvas.queue_draw();
             return;
         }
-        let pose = self.motion.borrow().pose();
         let scale = self.eff_scale.get();
-        let cur = Self::pose_widget_rect(&pose, alloc_w, alloc_h, scale);
+        let cur = Self::painted_widget_rect(&self.motion.borrow(), alloc_w, alloc_h, scale);
         let key = self.canvas.as_ptr() as usize;
         let prev_entry = LAST_DRAWN_RECTS.with(|cell| cell.borrow().get(&key).copied());
         let Some(prev) = prev_entry else {
@@ -1683,6 +1878,49 @@ impl Island {
         }
     }
 
+    fn queue_meter_draw(&self) {
+        let meter = resting_meter(
+            &self.motion.borrow(),
+            &self.data.borrow(),
+            &self.palette.get(),
+            &self.font_family.borrow(),
+            self.canvas.allocated_width(),
+            self.eff_scale.get(),
+        );
+        self.queue_area_draw(meter.map(|(_, area)| area));
+    }
+
+    fn queue_battery_card_draw(&self) {
+        let scale = self.eff_scale.get();
+        let card = resting_battery_card(
+            &self.motion.borrow(),
+            &self.data.borrow(),
+            self.canvas.allocated_width(),
+            scale,
+        );
+        let area = card.map(|r| widget_area((r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), scale));
+        self.queue_area_draw(area);
+    }
+
+    /// Repaint part of the resting menu, or all of it while it moves.
+    fn queue_area_draw(&self, area: Option<(i32, i32, i32, i32)>) {
+        match area {
+            Some((x0, y0, x1, y1)) => self.canvas.queue_draw_area(x0, y0, x1 - x0, y1 - y0),
+            None => self.queue_island_draw(),
+        }
+    }
+
+    fn is_visible(motion: &Motion) -> bool {
+        motion.pose().open > 0.02
+            && !motion.is_handoff_pending()
+            && !motion.is_hidden_for_recircles()
+    }
+
+    fn body_visible(motion: &Motion) -> bool {
+        let alpha = content_alpha(motion) * motion.expanded_body_alpha();
+        Self::is_visible(motion) && alpha > 0.004
+    }
+
     fn sync_surface_and_redraw(self: &Rc<Self>, moving: bool) {
         let (bridge_top, pose) = {
             let m = self.motion.borrow();
@@ -1693,8 +1931,16 @@ impl Island {
             self.pointer_pos.get().and_then(|pos| self.hit_control(pos)),
         );
         self.queue_island_draw();
+        self.start_ticking(moving);
+    }
 
-        let (discovery_running, status_snake_running) = {
+    /// Run the frame loop if something moves or flows.
+    fn start_ticking(self: &Rc<Self>, moving: bool) {
+        let (bridge_top, pose) = {
+            let m = self.motion.borrow();
+            (m.is_expanded() && !m.is_under_minimized_peer(), m.pose())
+        };
+        let (discovery_running, status_snake_running, charge_running) = {
             let data = self.data.borrow();
             let anim = self.flags.get().animate && !self.is_handoff_active();
             let disc = bridge_top && anim && data.transfer.is_discovering();
@@ -1709,11 +1955,19 @@ impl Island {
                         }
                     )
                 });
-            (disc, snake)
+            let charge = anim
+                && data.charge.is_animating()
+                && data.cards_visible()
+                && Self::body_visible(&self.motion.borrow());
+            (disc, snake, charge)
         };
-        if (moving || discovery_running || status_snake_running) && !self.ticking.replace(true) {
+        if (moving || discovery_running || status_snake_running || charge_running)
+            && !self.ticking.replace(true)
+        {
             let weak = Rc::downgrade(self);
             let previous = Cell::new(None);
+            let settled = Cell::new(false);
+            let send_moved = Cell::new(true);
             let started = glib::monotonic_time();
             self.canvas.add_tick_callback(move |_, clock| {
                 let Some(island) = weak.upgrade() else {
@@ -1733,21 +1987,23 @@ impl Island {
                 let (mut still_moving, visible, body_visible) = {
                     let mut motion = island.motion.borrow_mut();
                     let moving = motion.advance(dt, animate);
-                    let open = motion.pose().open;
-                    let visible = open > 0.02
-                        && !motion.is_handoff_pending()
-                        && !motion.is_hidden_for_recircles();
-                    let body_alpha = smoothstep(0.08, 0.52, open)
-                        * motion.handoff_content_alpha()
-                        * motion.expanded_body_alpha();
-                    (moving, visible, visible && body_alpha > 0.004)
+                    (moving, Self::is_visible(&motion), Self::body_visible(&motion))
                 };
-                {
-                    let mut data = island.data.borrow_mut();
-                    still_moving |= data.transfer.advance(dt, animate, visible, body_visible);
-                    still_moving |= data.status.advance(dt, animate, visible);
-                    still_moving |= data.tray.advance(dt, animate);
-                }
+                let charge_moving = {
+                    let mut data = island.edit(&[]);
+                    let transfer = data.transfer.advance(dt, animate, visible, body_visible);
+                    let tray = data.tray.advance(dt, animate);
+                    // A step that comes to rest still changed something, so count it as well.
+                    if send_moved.replace(transfer) || transfer {
+                        data.changes.mark(Card::Send);
+                    }
+                    still_moving |= transfer | tray | data.status.advance(dt, animate, visible);
+                    let flowing = body_visible && data.cards_visible() && data.charge.is_animating();
+                    if flowing {
+                        data.changes.mark_meter();
+                    }
+                    flowing && data.charge.advance(dt)
+                };
                 island.notify_slot_if_changed();
 
                 if let Some(pos) = island.pointer_pos.get() {
@@ -1762,9 +2018,15 @@ impl Island {
                     (m.is_expanded() && !m.is_under_minimized_peer(), m.pose())
                 };
                 island.update_input_shape(bridge_top, pose);
-                island.queue_island_draw();
+                // The charge meter can flow for hours. Once everything else has drawn its last
+                // frame, repaint only the meter instead of the whole menu.
+                if still_moving || !settled.replace(!still_moving) {
+                    island.queue_island_draw();
+                } else {
+                    island.queue_meter_draw();
+                }
 
-                if still_moving {
+                if still_moving || charge_moving {
                     glib::ControlFlow::Continue
                 } else {
                     island.ticking.set(false);
@@ -1805,13 +2067,17 @@ impl Island {
         let surface_w = canvas.allocated_width().max(1);
         let surface_h = canvas.allocated_height().max(1);
         let scale = self.eff_scale.get();
-        let drawn_rect = Self::pose_widget_rect(&pose, surface_w, surface_h, scale);
+        let drawn_rect = Self::painted_widget_rect(&motion, surface_w, surface_h, scale);
         LAST_DRAWN_RECTS.with(|cell| {
             cell.borrow_mut().insert(canvas.as_ptr() as usize, drawn_rect);
         });
 
         if let Some(effect) = effect {
-            if flags.blur_enabled && pose.open > 0.02 {
+            if flags.blur_enabled && pose.open > 0.02 && motion.lift() > 0.0 {
+                effect.update_with_scratch(|scratch| {
+                    append_moving_blur(&motion, scratch, surface_w, scale);
+                });
+            } else if flags.blur_enabled && pose.open > 0.02 {
                 let cx = f64::from(surface_w) * 0.5 + pose.x_offset * scale;
                 let w = pose.width * scale;
                 let h = pose.height * scale;
@@ -1833,96 +2099,37 @@ impl Island {
             compositor_blur: blur_available,
             high_contrast: flags.high_contrast,
         };
-        let screen_center_x = (f64::from(surface_w) / scale) * 0.5;
-        let center_x = screen_center_x + pose.x_offset;
         let data = self.data.borrow();
         let font = self.font_family.borrow();
+        let frame = Frame {
+            scale,
+            screen_center_x: (f64::from(surface_w) / scale) * 0.5,
+            data: &data,
+            motion: &motion,
+            pinned: self.pinned.get(),
+            palette: &palette,
+            material,
+            font: &font,
+        };
+        let meter_only = resting_meter(&motion, &data, &palette, &font, surface_w, scale)
+            .filter(|(_, area)| clip_is_within(cr, *area))
+            .map(|(bar, _)| bar);
 
         let _ = (|| -> Result<(), cairo::Error> {
             cr.save()?;
             configure_crisp_context(cr);
             cr.scale(scale, scale);
 
-            let compact_rim_weight = (1.0 - motion.ws_strip_visibility()).clamp(0.0, 1.0);
-            let status_rim = if data
-                .transfer
-                .active()
-                .is_some_and(|t| t.pending)
-            {
-                None
+            if let Some(bar) = &meter_only {
+                frame.paint_shell(cr)?;
+                repaint_meter(cr, bar, &data.charge, &palette, material)?;
             } else {
-                data.status.rim_tint(&palette, compact_rim_weight)
-            };
-            pose.draw_shell(
-                cr,
-                screen_center_x,
-                &palette,
-                material,
-                motion.hover_blend(),
-                motion.ws_flash_blend(),
-                status_rim,
-            )?;
-
-            let shell_x = center_x - pose.width * 0.5;
-            let shell_y = pose.top_y;
-            let inner_r = (pose.radius - 1.0).max(0.0);
-
-            cr.save()?;
-            rounded_rect(
-                cr,
-                shell_x + 1.0,
-                shell_y + 1.0,
-                (pose.width - 2.0).max(1.0),
-                (pose.height - 2.0).max(1.0),
-                inner_r,
-            );
-            cr.clip();
-
-            let shell_cy = shell_y + pose.height * 0.5;
-            if (pose.pop_scale - 1.0).abs() > 1e-4 {
-                cr.translate(center_x, shell_cy);
-                cr.scale(pose.pop_scale, pose.pop_scale);
-                cr.translate(-center_x, -shell_cy);
-            }
-
-            let (unscaled_w, unscaled_h) = motion.unscaled_size();
-            let base_left = center_x - unscaled_w * 0.5;
-            let base_top = shell_cy - unscaled_h * 0.5;
-            let content_alpha = smoothstep(0.08, 0.52, pose.open) * motion.handoff_content_alpha();
-
-            if content_alpha > 0.004 {
-                draw_header(
-                    cr,
-                    base_left,
-                    base_top,
-                    unscaled_w,
-                    &data,
-                    &motion,
-                    self.pinned.get(),
-                    &palette,
-                    material,
-                    &font,
-                    content_alpha,
-                )?;
-
-                let body_alpha = content_alpha * motion.expanded_body_alpha();
-                if body_alpha > 0.004 {
-                    let dy = (1.0 - motion.expanded_body_alpha()) * -5.0;
-                    draw_bento_body(
-                        cr,
-                        base_left,
-                        base_top + dy,
-                        &data,
-                        &motion,
-                        &palette,
-                        material,
-                        &font,
-                        body_alpha,
-                    )?;
+                let mut cards = self.cards.borrow_mut();
+                frame.paint(cr, &mut cards)?;
+                if motion.lift() == 0.0 && pose.open >= 1.0 && !motion.is_expanded() {
+                    cards.warm(cr, &frame)?;
                 }
             }
-
-            cr.restore()?;
             cr.restore()
         })();
 
@@ -1934,6 +2141,84 @@ impl Island {
             });
         }
     }
+}
+
+fn clip_is_within(cr: &Context, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> bool {
+    cr.clip_extents().is_ok_and(|(left, top, right, bottom)| {
+        left >= f64::from(x0)
+            && top >= f64::from(y0)
+            && right <= f64::from(x1)
+            && bottom <= f64::from(y1)
+    })
+}
+
+/// Where the battery card rests in the open menu, or nothing while the menu is still moving.
+fn resting_battery_card(
+    motion: &Motion,
+    data: &IslandData,
+    surface_w: i32,
+    scale: f64,
+) -> Option<Rect> {
+    let pose = motion.pose();
+    let at_rest = pose.open >= 1.0
+        && motion.lift() == 0.0
+        && motion.handoff_content_alpha() >= 1.0
+        && motion.expanded_body_alpha() >= 1.0
+        && data.tray.menu_blend.value <= 0.0
+        && data.transfer.menu_blend.value <= 0.0;
+    at_rest.then(|| {
+        let (w, h) = motion.unscaled_size();
+        let card = bento_rects().battery;
+        Rect {
+            x: f64::from(surface_w) / scale * 0.5 + pose.x_offset - w * 0.5 + card.x,
+            y: pose.top_y + pose.height * 0.5 - h * 0.5 + card.y,
+            ..card
+        }
+    })
+}
+
+/// Widget pixels covering a rectangle in logical units, as left, top, right and bottom.
+fn widget_area((x, y, w, h): (f64, f64, f64, f64), scale: f64) -> (i32, i32, i32, i32) {
+    (
+        (x * scale).floor() as i32,
+        (y * scale).floor() as i32,
+        ((x + w) * scale).ceil() as i32,
+        ((y + h) * scale).ceil() as i32,
+    )
+}
+
+/// The resting charge meter and the widget pixels it can touch.
+fn resting_meter(
+    motion: &Motion,
+    data: &IslandData,
+    palette: &Palette,
+    font_family: &str,
+    surface_w: i32,
+    scale: f64,
+) -> Option<(SilkBar, (i32, i32, i32, i32))> {
+    let card = resting_battery_card(motion, data, surface_w, scale)?;
+    let bar = charge_meter(
+        card,
+        &data.system.battery,
+        data.battery_pct_w,
+        palette,
+        font_family,
+        1.0,
+    );
+    Some((bar, widget_area(bar.bounds(), scale)))
+}
+
+/// Repaint a clipped meter over the freshly drawn shell. Only the battery card lies between them.
+fn repaint_meter(
+    cr: &Context,
+    bar: &SilkBar,
+    charge: &SilkMotion,
+    palette: &Palette,
+    material: Material,
+) -> Result<(), cairo::Error> {
+    battery_card_fill(cr, palette, material, 1.0);
+    cr.paint()?;
+    bar.draw(cr, charge)
 }
 
 struct BentoRects {
@@ -2155,6 +2440,42 @@ fn compute_header_alphas(
     }
 }
 
+/// The active workspace's dot on its way to another one: a single stretched drop that grows
+/// thinner as it grows longer. Light falls on the drop itself, without a second outline.
+#[allow(clippy::too_many_arguments)]
+fn draw_travelling_drop(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    half: f64,
+    radius: f64,
+    lift: f64,
+    accent: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    let core = radius * (radius / half.max(radius)).powf(0.34);
+    rounded_rect(cr, x - half, y - core, half * 2.0, core * 2.0, core);
+    color(cr, accent, alpha);
+    cr.fill()?;
+    let outline = Outline::Box {
+        cx: x,
+        cy: y,
+        width: half * 2.0,
+        height: core * 2.0,
+        radius: core,
+    };
+    let look = Bead {
+        tint: accent,
+        tint_alpha: 0.0,
+        zoom: 1.0,
+        gloss: SOFT_GLOSS,
+        bevel: core * 0.85,
+        lift,
+        opacity: alpha,
+    };
+    lens::bead(cr, &outline, (x, y), look)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_header(
     cr: &Context,
@@ -2236,6 +2557,7 @@ fn draw_header(
         cr.clip();
 
         let active_local_x = motion.active_dot_x();
+        let (stretch, dot_lift) = motion.active_dot_glide();
         let dot_cy = cap.y + cap.h * 0.5;
         let inactive_stroke = lerp_rgb(palette.text_suggestion, palette.text_primary, 0.18);
 
@@ -2247,21 +2569,18 @@ fn draw_header(
             let dx = cap.x + dot.local_x;
             let ctrl = dot.visible_index.map(ControlId::Workspace);
             let hovered = ctrl.is_some() && motion.hovered_control() == ctrl;
-            let pressed = ctrl.is_some_and(|c| motion.active_pressed(c));
-            let dist_to_active = (dot.local_x - active_local_x).abs() / WS_DOT_STEP;
+            let press = ctrl.map_or(0.0, |c| motion.press_depth(c));
+            // A stretched drop hides every circle it covers, not only the one at its middle.
+            let covered = if dot_lift > 0.0 { stretch } else { 0.0 };
+            let dist_to_active =
+                ((dot.local_x - active_local_x).abs() - covered).max(0.0) / WS_DOT_STEP;
             let hollow_vis = smoothstep(0.12, 0.55, dist_to_active);
 
             if hollow_vis > 0.01 {
                 let scale = lerp(0.60, 1.0, p);
                 let r = (WS_DOT_RADIUS - 0.35)
                     * scale
-                    * if pressed {
-                        0.88
-                    } else if hovered {
-                        1.08
-                    } else {
-                        1.0
-                    };
+                    * lerp(if hovered { 1.08 } else { 1.0 }, 0.88, press);
                 cr.new_sub_path();
                 cr.arc(dx, dot_cy, r, 0.0, TAU);
                 let ring_col = if hovered {
@@ -2282,10 +2601,19 @@ fn draw_header(
         // Smooth gliding filled active circle on top (single cohesive ReLib accent_action).
         let active_x = cap.x + active_local_x;
         let active_r = WS_DOT_RADIUS + 0.35 + 0.40 * motion.ws_flash_blend();
-        cr.new_sub_path();
-        cr.arc(active_x, dot_cy, active_r, 0.0, TAU);
-        color(cr, palette.accent_action, ws_alpha);
-        cr.fill()?;
+        if dot_lift > 0.0 {
+            let half = (active_r + stretch).max(2.0);
+            lens::buffered(cr, (cap.x, cap.y, cap.w, cap.h), |cr| {
+                draw_travelling_drop(
+                    cr, active_x, dot_cy, half, active_r, dot_lift, palette.accent_action, ws_alpha,
+                )
+            })?;
+        } else {
+            cr.new_sub_path();
+            cr.arc(active_x, dot_cy, active_r, 0.0, TAU);
+            color(cr, palette.accent_action, ws_alpha);
+            cr.fill()?;
+        }
         cr.restore()?;
     }
 
@@ -2563,7 +2891,7 @@ fn draw_header(
             cr,
             power_rect,
             motion.control_focus(ControlId::Power),
-            motion.active_pressed(ControlId::Power),
+            motion.press_depth(ControlId::Power),
             palette,
             material.high_contrast,
             extra_alpha,
@@ -2574,229 +2902,10 @@ fn draw_header(
             pin_rect,
             pinned,
             motion.control_focus(ControlId::Pin),
-            motion.active_pressed(ControlId::Pin),
+            motion.press_depth(ControlId::Pin),
             palette,
             material.high_contrast,
             extra_alpha,
-        )?;
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_bento_body(
-    cr: &Context,
-    shell_left: f64,
-    shell_top: f64,
-    data: &IslandData,
-    motion: &Motion,
-    palette: &Palette,
-    material: Material,
-    font_family: &str,
-    alpha: f64,
-) -> Result<(), cairo::Error> {
-    let rects = bento_rects();
-    let shift = |r: Rect| Rect {
-        x: shell_left + r.x,
-        y: shell_top + r.y,
-        w: r.w,
-        h: r.h,
-    };
-    let error_for = |id: ControlId| -> Option<&str> {
-        data.inline_error
-            .as_ref()
-            .filter(|(c, _)| *c == id)
-            .map(|(_, msg)| msg.as_str())
-    };
-    // Single cohesive accent across the view ($baseline-ui), matching JAMeWi.
-    let accent = palette.accent_action;
-
-    let tray_menu_blend = data.tray.menu_blend.value.clamp(0.0, 1.0);
-    if tray_menu_blend > 0.004 {
-        tray::draw_menu(
-            cr,
-            shell_left,
-            shell_top,
-            &data.tray,
-            motion,
-            palette,
-            material,
-            font_family,
-            alpha * tray_menu_blend,
-        )?;
-        if tray_menu_blend > 0.996 {
-            return Ok(());
-        }
-    }
-
-    let menu_blend = data.transfer.menu_blend.value.clamp(0.0, 1.0);
-    if menu_blend > 0.004 {
-        transfer::draw_devices(
-            cr,
-            shell_left,
-            shell_top,
-            &data.transfer,
-            motion,
-            palette,
-            material,
-            font_family,
-            alpha * (1.0 - tray_menu_blend) * menu_blend,
-        )?;
-        if menu_blend > 0.996 {
-            return Ok(());
-        }
-    }
-    let alpha = alpha * (1.0 - menu_blend) * (1.0 - tray_menu_blend);
-    transfer::draw_row(
-        cr,
-        shift(rects.send),
-        data,
-        motion,
-        palette,
-        material,
-        font_family,
-        alpha,
-    )?;
-
-    // Row 1: Hero connectivity cards (Wi-Fi + Bluetooth -> ReCircles menus)
-    let wifi_err = error_for(ControlId::Wifi);
-    draw_hero_card(
-        cr,
-        shift(rects.wifi),
-        &data.system.wifi.label,
-        wifi_err.unwrap_or(&data.system.wifi.detail),
-        wifi_err.is_some(),
-        data.system.wifi.connected,
-        accent,
-        motion.control_focus(ControlId::Wifi),
-        motion.active_pressed(ControlId::Wifi),
-        palette,
-        material,
-        font_family,
-        alpha,
-        |cr, cx, cy, col, a| {
-            if data.system.wifi.wired {
-                draw_ethernet_icon(cr, cx, cy, col, a)
-            } else {
-                draw_wifi_icon(cr, cx, cy, col, a)
-            }
-        },
-    )?;
-
-    let bt_err = error_for(ControlId::Bluetooth);
-    let bt_primary = if bt_err.is_none() && data.system.bluetooth.connected {
-        data.system.bluetooth.primary()
-    } else {
-        None
-    };
-    let bt_well = bt_primary.map(|dev| {
-        let state_color = bt_battery_color(palette, dev.battery, dev.charging);
-        let charging = dev.charging && dev.battery.is_some();
-        let low = is_bt_low_battery(dev.battery, dev.charging);
-        HeroWellProgress {
-            fraction: dev.battery.map(|pct| f64::from(pct.min(100)) / 100.0),
-            state_color,
-            charging,
-            tint_subtitle: low,
-        }
-    });
-    let bt_kind = bt_primary.map_or(BluetoothDeviceKind::Generic, |dev| dev.kind);
-    draw_hero_card_inner(
-        cr,
-        shift(rects.bluetooth),
-        "Bluetooth",
-        bt_err.unwrap_or(&data.system.bluetooth.detail),
-        bt_err.is_some(),
-        data.system.bluetooth.connected || data.system.bluetooth.powered,
-        accent,
-        bt_well,
-        motion.control_focus(ControlId::Bluetooth),
-        motion.active_pressed(ControlId::Bluetooth),
-        palette,
-        material,
-        font_family,
-        alpha,
-        |cr, cx, cy, col, a| draw_bt_device_icon(cr, cx, cy, bt_kind, col, a),
-    )?;
-
-    // Row 2: 3 Quick Action cards (Caffeinator toggle, Notifications, Clipboard)
-    draw_caffeine_card(
-        cr,
-        shift(rects.caffeine),
-        data.caffeine_active,
-        motion.caffeine_blend(),
-        motion.control_focus(ControlId::Caffeine),
-        motion.active_pressed(ControlId::Caffeine),
-        palette,
-        material,
-        font_family,
-        alpha,
-    )?;
-
-    let notif_err = error_for(ControlId::Notifications);
-    draw_action_card(
-        cr,
-        shift(rects.notifications),
-        "Notifications",
-        notif_err.unwrap_or(&data.system.notifications.latest),
-        notif_err.is_some(),
-        data.system.notifications.count > 0,
-        (data.system.notifications.count > 0)
-            .then(|| data.system.notifications.count.min(99).to_string()),
-        accent,
-        motion.control_focus(ControlId::Notifications),
-        motion.active_pressed(ControlId::Notifications),
-        palette,
-        material,
-        font_family,
-        alpha,
-        draw_bell_icon,
-    )?;
-
-    let clip_err = error_for(ControlId::Clipboard);
-    draw_action_card(
-        cr,
-        shift(rects.clipboard),
-        "Clipboard",
-        clip_err.unwrap_or("Open history"),
-        clip_err.is_some(),
-        false,
-        None,
-        accent,
-        motion.control_focus(ControlId::Clipboard),
-        motion.active_pressed(ControlId::Clipboard),
-        palette,
-        material,
-        font_family,
-        alpha,
-        draw_clipboard_icon,
-    )?;
-
-    // Row 3: Passive System telemetry box — Battery + CPU / RAM / Storage (read-only)
-    draw_battery_strip(
-        cr,
-        shift(rects.battery),
-        &data.system.battery,
-        &data.system.resources,
-        data.battery_pct_w,
-        palette,
-        material,
-        font_family,
-        alpha,
-    )?;
-
-    // Row 4: System tray app icons at the end of ReIsland (hidden cleanly when empty).
-    if let Some(strip) = data.tray.strip_rect() {
-        tray::draw_strip(
-            cr,
-            shift(strip),
-            &data.tray,
-            motion,
-            palette,
-            material,
-            font_family,
-            alpha,
         )?;
     }
 
@@ -2821,7 +2930,7 @@ fn draw_hero_card(
     active: bool,
     accent: Rgb,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     material: Material,
     font_family: &str,
@@ -2838,7 +2947,7 @@ fn draw_hero_card(
         accent,
         None,
         hover,
-        pressed,
+        press,
         palette,
         material,
         font_family,
@@ -2858,7 +2967,7 @@ fn draw_hero_card_inner(
     accent: Rgb,
     well_progress: Option<HeroWellProgress>,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     material: Material,
     font_family: &str,
@@ -2867,9 +2976,9 @@ fn draw_hero_card_inner(
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.97, 0.97);
+        cr.scale(press_scale(0.97, press), press_scale(0.97, press));
         cr.translate(-cx, -cy);
     }
 
@@ -3148,6 +3257,7 @@ fn stroke_rounded_rect_progress(
     cr.restore()
 }
 
+/// While it switches, the card's new state pours out of the cup behind one curved, liquid front.
 #[allow(clippy::too_many_arguments)]
 fn draw_caffeine_card(
     cr: &Context,
@@ -3155,7 +3265,60 @@ fn draw_caffeine_card(
     active: bool,
     blend: f64,
     hover: f64,
-    pressed: bool,
+    press: f64,
+    palette: &Palette,
+    material: Material,
+    font_family: &str,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    let draw = |active: bool, blend: f64| {
+        draw_caffeine_state(
+            cr, rect, active, blend, hover, press, palette, material, font_family, alpha,
+        )
+    };
+    if blend <= 0.004 || blend >= 0.996 {
+        return draw(active, blend);
+    }
+    let cup = (rect.x + 21.0, rect.y + 21.0);
+    let front = ((rect.w - 21.0).hypot(rect.h - 21.0) + 12.0) * blend;
+    for poured in [false, true] {
+        cr.save()?;
+        if !poured {
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.rectangle(rect.x - 4.0, rect.y - 4.0, rect.w + 8.0, rect.h + 8.0);
+        }
+        cr.new_sub_path();
+        cr.arc(cup.0, cup.1, front, 0.0, TAU);
+        cr.clip();
+        cr.set_fill_rule(cairo::FillRule::Winding);
+        draw(poured, f64::from(poured))?;
+        cr.restore()?;
+    }
+    cr.save()?;
+    rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, 16.0);
+    cr.clip();
+    let look = Bead {
+        tint: palette.accent_action,
+        tint_alpha: 0.0,
+        zoom: 1.0,
+        gloss: 0.26,
+        bevel: 11.0,
+        lift: (PI * blend).sin().max(0.0).sqrt() * 0.9,
+        opacity: alpha,
+    };
+    let outline = Outline::Disc { cx: cup.0, cy: cup.1, radius: front };
+    lens::bead(cr, &outline, cup, look)?;
+    cr.restore()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_caffeine_state(
+    cr: &Context,
+    rect: Rect,
+    active: bool,
+    blend: f64,
+    hover: f64,
+    press: f64,
     palette: &Palette,
     material: Material,
     font_family: &str,
@@ -3164,9 +3327,9 @@ fn draw_caffeine_card(
     let accent = palette.accent_action;
     let (cx, cy) = rect.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.96, 0.96);
+        cr.scale(press_scale(0.96, press), press_scale(0.96, press));
         cr.translate(-cx, -cy);
     }
 
@@ -3253,7 +3416,7 @@ fn draw_action_card(
     badge: Option<String>,
     accent: Rgb,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     material: Material,
     font_family: &str,
@@ -3262,9 +3425,9 @@ fn draw_action_card(
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.96, 0.96);
+        cr.scale(press_scale(0.96, press), press_scale(0.96, press));
         cr.translate(-cx, -cy);
     }
 
@@ -3382,25 +3545,370 @@ fn draw_action_card(
     cr.restore()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_battery_strip(
+fn power_profile_track_rect(battery_rect: Rect) -> Rect {
+    Rect {
+        x: battery_rect.x + SIDE_PAD,
+        y: battery_rect.y + POWER_TRACK_OFFSET_Y,
+        w: (battery_rect.w - SIDE_PAD * 2.0).max(1.0),
+        h: POWER_TRACK_H,
+    }
+}
+
+fn power_profile_segment_rect(track: Rect, count: usize, idx: usize) -> Rect {
+    let n = count.max(1);
+    let inner_w = (track.w - POWER_TRACK_PAD * 2.0).max(1.0);
+    let seg_w = ((inner_w - POWER_SEG_GAP * (n.saturating_sub(1) as f64)) / n as f64).max(1.0);
+    Rect {
+        x: track.x + POWER_TRACK_PAD + idx as f64 * (seg_w + POWER_SEG_GAP),
+        y: track.y + POWER_TRACK_PAD,
+        w: seg_w,
+        h: (track.h - POWER_TRACK_PAD * 2.0).max(1.0),
+    }
+}
+
+fn hit_power_profile_switch(
+    battery_rect: Rect,
+    profile_count: usize,
+    lx: f64,
+    ly: f64,
+) -> Option<ControlId> {
+    if profile_count == 0 {
+        return None;
+    }
+    let track = power_profile_track_rect(battery_rect);
+    if !track.contains(lx, ly, 0.0) {
+        return None;
+    }
+    for idx in 0..profile_count {
+        if power_profile_segment_rect(track, profile_count, idx).contains(lx, ly, 1.0) {
+            return Some(ControlId::PowerProfile(idx));
+        }
+    }
+    None
+}
+
+fn draw_power_profile_icon(
     cr: &Context,
-    rect: Rect,
-    battery: &crate::system::BatteryStatus,
-    resources: &ResourceUsage,
-    pct_w: f64,
+    cx: f64,
+    cy: f64,
+    profile: PowerProfile,
+    col: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    cr.translate(cx, cy);
+    cr.scale(0.66, 0.66);
+    let res = match profile {
+        PowerProfile::PowerSaver => status_pill::draw_leaf_icon(cr, 0.0, 0.0, col, alpha),
+        PowerProfile::Balanced => status_pill::draw_balanced_icon(cr, 0.0, 0.0, col, alpha),
+        PowerProfile::Performance => status_pill::draw_gauge_icon(cr, 0.0, 0.0, col, alpha),
+    };
+    cr.restore()?;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_power_profile_switch(
+    cr: &Context,
+    track: Rect,
+    status: &PowerProfileStatus,
+    error: Option<&str>,
+    motion: &Motion,
     palette: &Palette,
     material: Material,
     font_family: &str,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    // Quieter passive surface — intentionally non-interactive telemetry.
-    rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, 14.0);
+    let is_error = error.is_some();
+    rounded_rect(cr, track.x, track.y, track.w, track.h, 10.0);
+    color(
+        cr,
+        palette.recessed_fill(),
+        material.control_opacity(0.42, 0.72) * alpha,
+    );
+    cr.fill_preserve()?;
+    let border_col = if is_error {
+        palette.accent_windows
+    } else {
+        palette.capsule_border
+    };
+    let border_alpha = if material.high_contrast {
+        0.75
+    } else if is_error {
+        0.70
+    } else {
+        0.16
+    };
+    color(cr, border_col, border_alpha * alpha);
+    cr.set_line_width(if material.high_contrast { 1.2 } else { 0.9 });
+    cr.stroke()?;
+
+    if let Some(msg) = error {
+        draw_text_optical_y(
+            cr,
+            font_family,
+            10.5,
+            Weight::Semibold,
+            msg,
+            track.x + 10.0,
+            track.center().1,
+            (track.w - 20.0).max(16.0),
+            Alignment::Center,
+            true,
+            false,
+            palette.accent_windows,
+            palette.text_shadow,
+            alpha * 0.96,
+        )?;
+        return Ok(());
+    }
+
+    let n = status.profiles.len();
+    if n == 0 {
+        draw_text_optical_y(
+            cr,
+            font_family,
+            10.5,
+            Weight::Normal,
+            "Power profiles unavailable",
+            track.x + 10.0,
+            track.center().1,
+            (track.w - 20.0).max(16.0),
+            Alignment::Center,
+            true,
+            false,
+            palette.text_suggestion,
+            palette.text_shadow,
+            alpha * 0.88,
+        )?;
+        return Ok(());
+    }
+
+    let seg_r = 7.5;
+    let first_seg = power_profile_segment_rect(track, n, 0);
+    let step = first_seg.w + POWER_SEG_GAP;
+    let thumb_alpha = motion.power_profile_thumb_alpha();
+    let thumb_pos = motion
+        .power_profile_thumb_pos()
+        .clamp(0.0, (n.saturating_sub(1)) as f64);
+    let (glide_left, glide_width, glide_lift) = motion.power_profile_thumb_glide();
+    let active_idx = status.active_index();
+
+    // Subtle hover plates on inactive segments beneath the sliding active thumb.
+    for idx in 0..n {
+        if active_idx == Some(idx) {
+            continue;
+        }
+        let hover = motion.control_focus(ControlId::PowerProfile(idx));
+        if hover <= 0.004 {
+            continue;
+        }
+        let seg = power_profile_segment_rect(track, n, idx);
+        rounded_rect(cr, seg.x, seg.y, seg.w, seg.h, seg_r);
+        color(
+            cr,
+            palette.divider,
+            material.control_opacity(0.11, 0.18) * hover * alpha,
+        );
+        cr.fill()?;
+    }
+
+    // Spring-gliding active segment pill (single cohesive accent_action).
+    if thumb_alpha > 0.004 {
+        let mut thumb = Rect {
+            x: track.x + POWER_TRACK_PAD + thumb_pos * step,
+            ..first_seg
+        };
+        if glide_lift > 0.0 {
+            thumb.x = track.x + POWER_TRACK_PAD + glide_left * step;
+            thumb.w = (glide_width * step - POWER_SEG_GAP).max(8.0);
+        }
+        let active_hover = active_idx
+            .map_or(0.0, |i| motion.control_focus(ControlId::PowerProfile(i)));
+        rounded_rect(cr, thumb.x, thumb.y, thumb.w, thumb.h, seg_r);
+        color(
+            cr,
+            palette.accent_action,
+            (0.22 + 0.07 * active_hover) * thumb_alpha * alpha,
+        );
+        cr.fill_preserve()?;
+        let stroke_col = lerp_rgb(
+            palette.accent_action,
+            palette.text_primary,
+            0.18 * active_hover,
+        );
+        color(
+            cr,
+            stroke_col,
+            (if material.high_contrast {
+                0.95
+            } else {
+                0.48 + 0.22 * active_hover
+            }) * thumb_alpha
+                * alpha,
+        );
+        cr.set_line_width(if material.high_contrast { 1.3 } else { 0.95 });
+        cr.stroke()?;
+    }
+
+    // Segment icons + labels with smooth thumb-synced color crossfade and tactile press feedback.
+    const ICON_VIS_W: f64 = 10.5;
+    const ICON_GAP: f64 = 4.5;
+    const SEG_PAD_X: f64 = 5.0;
+    let dim_factor = if status.available || material.high_contrast {
+        1.0
+    } else {
+        0.78
+    };
+    for (idx, &profile) in status.profiles.iter().enumerate() {
+        let seg = power_profile_segment_rect(track, n, idx);
+        let id = ControlId::PowerProfile(idx);
+        let hover = motion.control_focus(id);
+        let is_active = active_idx == Some(idx);
+        let press = if is_active { 0.0 } else { motion.press_depth(id) };
+        let active_w = (1.0 - (thumb_pos - idx as f64).abs()).clamp(0.0, 1.0) * thumb_alpha;
+        let (scx, scy) = seg.center();
+
+        let idle_col = lerp_rgb(palette.text_suggestion, palette.text_primary, 0.45 * hover);
+        let icon_col = lerp_rgb(idle_col, palette.accent_action, active_w);
+        let text_col = lerp_rgb(idle_col, palette.text_primary, active_w);
+        let base_alpha = if material.high_contrast {
+            1.0
+        } else {
+            lerp(0.86, 1.0, active_w.max(hover))
+        };
+        let item_alpha = base_alpha * dim_factor * alpha;
+
+        let label = profile.label();
+        let max_text_w = (seg.w - ICON_VIS_W - ICON_GAP - SEG_PAD_X * 2.0).max(16.0);
+        let text_w = measure_text_width(font_family, 10.5, Weight::Semibold, label)
+            .ceil()
+            .min(max_text_w);
+        let group_w = ICON_VIS_W + ICON_GAP + text_w;
+        let start_x = seg.x + (seg.w - group_w) * 0.5;
+        let icon_cx = start_x + ICON_VIS_W * 0.5;
+        let text_x = start_x + ICON_VIS_W + ICON_GAP;
+
+        cr.save()?;
+        if press != 0.0 {
+            cr.translate(scx, scy);
+            cr.scale(press_scale(0.97, press), press_scale(0.97, press));
+            cr.translate(-scx, -scy);
+        }
+        draw_power_profile_icon(cr, icon_cx, scy, profile, icon_col, item_alpha)?;
+        draw_text_optical_y(
+            cr,
+            font_family,
+            10.5,
+            Weight::Semibold,
+            label,
+            text_x,
+            scy,
+            (seg.x + seg.w - SEG_PAD_X - text_x).max(12.0),
+            Alignment::Left,
+            true,
+            false,
+            text_col,
+            palette.text_shadow,
+            item_alpha,
+        )?;
+        cr.restore()?;
+    }
+
+    // The gliding thumb is a small lens. It bends the labels it passes over.
+    if glide_lift > 0.0 && thumb_alpha > 0.004 {
+        let x = track.x + POWER_TRACK_PAD + glide_left * step - 2.5 * glide_lift;
+        let width = (glide_width * step - POWER_SEG_GAP).max(8.0) + 5.0 * glide_lift;
+        let thin = ((first_seg.w + 5.0) / width.max(first_seg.w)).powf(0.30);
+        let half = (first_seg.h * 0.5 + 4.2 * glide_lift) * thin;
+        let centre = (x + width * 0.5, first_seg.center().1);
+        let outline = Outline::Box {
+            cx: centre.0,
+            cy: centre.1,
+            width,
+            height: half * 2.0,
+            radius: lerp(seg_r, half, glide_lift),
+        };
+        let look = Bead {
+            tint: palette.accent_action,
+            tint_alpha: 0.06,
+            zoom: 1.10,
+            gloss: SOFT_GLOSS,
+            bevel: half * 0.80,
+            lift: glide_lift,
+            opacity: thumb_alpha * alpha,
+        };
+        lens::bead(cr, &outline, centre, look)?;
+    }
+
+    Ok(())
+}
+
+const BATTERY_ROW_CY: f64 = 20.0;
+const BATTERY_ICON_HALF_W: f64 = 10.265;
+
+fn battery_card_fill(cr: &Context, palette: &Palette, material: Material, alpha: f64) {
     color(
         cr,
         palette.recessed_fill(),
         material.control_opacity(0.30, 0.56) * alpha,
     );
+}
+
+fn battery_color(battery: &BatteryStatus, palette: &Palette) -> Rgb {
+    match battery.kind {
+        BatteryKind::Discharging if battery.percent <= 20 => palette.accent_windows,
+        _ => palette.accent_action,
+    }
+}
+
+fn battery_detail_width(battery: &BatteryStatus, font_family: &str) -> f64 {
+    (measure_text_width(font_family, 10.5, Weight::Normal, &battery.detail).ceil() + 4.0).min(144.0)
+}
+
+/// Lay out the charge meter between the percentage and the remaining time.
+fn charge_meter(
+    card: Rect,
+    battery: &BatteryStatus,
+    pct_w: f64,
+    palette: &Palette,
+    font_family: &str,
+    alpha: f64,
+) -> SilkBar {
+    let x = card.x + SIDE_PAD + BATTERY_ICON_HALF_W * 2.0 + 8.0 + pct_w + 8.0;
+    let end = card.x + card.w - SIDE_PAD - battery_detail_width(battery, font_family) - 10.0;
+    SilkBar {
+        x,
+        center_y: card.y + BATTERY_ROW_CY,
+        width: (end - x).max(24.0),
+        height: 6.0,
+        accent: battery_color(battery, palette),
+        accent_opacity: 0.90,
+        track: palette.divider,
+        track_opacity: 0.14,
+        opacity: alpha,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_strip(
+    cr: &Context,
+    rect: Rect,
+    battery: &BatteryStatus,
+    power_profile: &PowerProfileStatus,
+    power_profile_error: Option<&str>,
+    resources: &ResourceUsage,
+    pct_w: f64,
+    charge: &SilkMotion,
+    motion: &Motion,
+    palette: &Palette,
+    material: Material,
+    font_family: &str,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    // Quieter recessed surface housing battery telemetry, power mode switch, and resource meters.
+    rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, 14.0);
+    battery_card_fill(cr, palette, material, alpha);
     cr.fill_preserve()?;
     color(
         cr,
@@ -3410,15 +3918,11 @@ fn draw_battery_strip(
     cr.set_line_width(if material.high_contrast { 1.2 } else { 0.9 });
     cr.stroke()?;
 
-    // Top row: Battery telemetry (40px band)
-    let cy = rect.y + 20.0;
-    let bar_color = match battery.kind {
-        BatteryKind::Discharging if battery.percent <= 20 => palette.accent_windows,
-        _ => palette.accent_action,
-    };
+    // Top row: Battery telemetry
+    let cy = rect.y + BATTERY_ROW_CY;
+    let bar_color = battery_color(battery, palette);
 
-    const ICON_HALF_W: f64 = 10.265;
-    let icon_cx = rect.x + SIDE_PAD + ICON_HALF_W;
+    let icon_cx = rect.x + SIDE_PAD + BATTERY_ICON_HALF_W;
     draw_battery_icon(
         cr,
         icon_cx,
@@ -3434,7 +3938,7 @@ fn draw_battery_strip(
     } else {
         String::from("AC")
     };
-    let pct_x = icon_cx + ICON_HALF_W + 8.0;
+    let pct_x = icon_cx + BATTERY_ICON_HALF_W + 8.0;
     draw_text_optical_y(
         cr,
         font_family,
@@ -3452,9 +3956,7 @@ fn draw_battery_strip(
         alpha,
     )?;
 
-    let detail_w = (measure_text_width(font_family, 10.5, Weight::Normal, &battery.detail).ceil()
-        + 4.0)
-        .min(144.0);
+    let detail_w = battery_detail_width(battery, font_family);
     let detail_x = rect.x + rect.w - SIDE_PAD - detail_w;
     draw_text_optical_y(
         cr,
@@ -3473,29 +3975,25 @@ fn draw_battery_strip(
         alpha * 0.88,
     )?;
 
-    // Horizontal charge meter between percentage and remaining time (solid accent, no gradient).
-    let track_x = pct_x + pct_w + 8.0;
-    let track_w = (detail_x - 10.0 - track_x).max(24.0);
-    let track_h = 6.0;
-    let track_y = cy - track_h * 0.5;
-    rounded_rect(cr, track_x, track_y, track_w, track_h, 3.0);
-    color(cr, palette.divider, 0.14 * alpha);
-    cr.fill()?;
+    // Charge meter between percentage and remaining time. Flat, with silk ribbons while charging.
+    charge_meter(rect, battery, pct_w, palette, font_family, alpha).draw(cr, charge)?;
 
-    let fill_frac = if battery.present {
-        f64::from(battery.percent.min(100)) / 100.0
-    } else {
-        1.0
-    };
-    let fill_w = (track_w * fill_frac).max(if fill_frac > 0.0 { 6.0 } else { 0.0 });
-    if fill_w > 0.5 {
-        rounded_rect(cr, track_x, track_y, fill_w, track_h, 3.0);
-        color(cr, bar_color, 0.90 * alpha);
-        cr.fill()?;
-    }
+    // Middle row: Interactive performance mode switch directly under the battery indicator.
+    let pp_track = power_profile_track_rect(rect);
+    draw_power_profile_switch(
+        cr,
+        pp_track,
+        power_profile,
+        power_profile_error,
+        motion,
+        palette,
+        material,
+        font_family,
+        alpha,
+    )?;
 
-    // Subtle hairline separator between battery and resource meters.
-    let div_y = rect.y + 40.5;
+    // Subtle hairline separator between power controls and resource meters.
+    let div_y = rect.y + 76.5;
     cr.move_to(rect.x + SIDE_PAD, div_y);
     cr.line_to(rect.x + rect.w - SIDE_PAD, div_y);
     color(
@@ -3506,98 +4004,204 @@ fn draw_battery_strip(
     cr.set_line_width(0.85);
     cr.stroke()?;
 
-    // Bottom row: CPU / RAM / Storage compact meters
+    // Bottom 2x3 grid: Row 1 (CPU / RAM / Storage) + Row 2 (Temp / GPU / Fan) compact meters
     const COL_GAP: f64 = 12.0;
+    const METER_ROW_STRIDE: f64 = 34.0;
     let inner_w = (rect.w - SIDE_PAD * 2.0).max(1.0);
     let col_w = (inner_w - COL_GAP * 2.0) / 3.0;
-    let label_cy = rect.y + 56.0;
     let bar_h = 4.5;
-    let bar_y = rect.y + 69.5;
 
-    let items: [(&str, Option<u8>, fn(&Context, f64, f64, Rgb, f64) -> Result<(), cairo::Error>); 3] = [
-        ("CPU", resources.cpu_percent, draw_cpu_icon),
-        ("RAM", resources.ram_percent, draw_ram_icon),
-        ("Storage", resources.storage_percent, draw_storage_icon),
+    struct ResourceMeter {
+        label: &'static str,
+        value: String,
+        unit: Option<&'static str>,
+        available: bool,
+        fraction: f64,
+        active_min_cap: bool,
+        draw_icon: fn(&Context, f64, f64, Rgb, f64) -> Result<(), cairo::Error>,
+    }
+
+    let pct_meter = |label: &'static str,
+                     pct: Option<u8>,
+                     draw_icon: fn(&Context, f64, f64, Rgb, f64) -> Result<(), cairo::Error>|
+     -> ResourceMeter {
+        ResourceMeter {
+            label,
+            value: match pct {
+                Some(p) => format!("{p}%"),
+                None => String::from("--"),
+            },
+            unit: None,
+            available: pct.is_some(),
+            fraction: pct.map_or(0.0, |p| f64::from(p.min(100)) / 100.0),
+            active_min_cap: pct.is_some_and(|p| p > 0),
+            draw_icon,
+        }
+    };
+
+    let temp_meter = ResourceMeter {
+        label: "Temp",
+        value: match resources.cpu_temp_c {
+            Some(c) => format!("{c}°C"),
+            None => String::from("--"),
+        },
+        unit: None,
+        available: resources.cpu_temp_c.is_some(),
+        fraction: resources
+            .cpu_temp_c
+            .map_or(0.0, |c| f64::from(c.min(100)) / 100.0),
+        active_min_cap: resources.cpu_temp_c.is_some_and(|c| c > 0),
+        draw_icon: draw_temp_icon,
+    };
+
+    let fan_meter = match resources.fan_speed {
+        Some(fan @ FanSpeed::Rpm { rpm, .. }) => ResourceMeter {
+            label: "Fan",
+            value: format_fan_rpm_number(rpm),
+            unit: Some("RPM"),
+            available: true,
+            fraction: f64::from(fan.load_percent()) / 100.0,
+            active_min_cap: rpm > 0,
+            draw_icon: draw_fan_icon,
+        },
+        Some(fan @ FanSpeed::Percent(pct)) => ResourceMeter {
+            label: "Fan",
+            value: format!("{pct}%"),
+            unit: None,
+            available: true,
+            fraction: f64::from(fan.load_percent()) / 100.0,
+            active_min_cap: pct > 0,
+            draw_icon: draw_fan_icon,
+        },
+        None => ResourceMeter {
+            label: "Fan",
+            value: String::from("--"),
+            unit: None,
+            available: false,
+            fraction: 0.0,
+            active_min_cap: false,
+            draw_icon: draw_fan_icon,
+        },
+    };
+
+    let rows: [[ResourceMeter; 3]; 2] = [
+        [
+            pct_meter("CPU", resources.cpu_percent, draw_cpu_icon),
+            pct_meter("RAM", resources.ram_percent, draw_ram_icon),
+            pct_meter("Storage", resources.storage_percent, draw_storage_icon),
+        ],
+        [
+            temp_meter,
+            pct_meter("GPU", resources.gpu_percent, draw_gpu_icon),
+            fan_meter,
+        ],
     ];
 
-    for (idx, (label, pct, draw_icon)) in items.into_iter().enumerate() {
-        let col_x = rect.x + SIDE_PAD + idx as f64 * (col_w + COL_GAP);
-        let high = pct.is_some_and(|p| p >= 85);
-        let meter_col = if high {
-            palette.accent_windows
-        } else {
-            palette.text_suggestion
-        };
-        let icon_alpha = if high { alpha } else { alpha * 0.90 };
-        let fill_alpha = if high {
-            0.90
-        } else if material.high_contrast {
-            0.85
-        } else {
-            0.68
-        } * alpha;
+    for (row_idx, row) in rows.into_iter().enumerate() {
+        let row_offset = row_idx as f64 * METER_ROW_STRIDE;
+        let label_cy = rect.y + 92.0 + row_offset;
+        let bar_y = rect.y + 105.5 + row_offset;
 
-        draw_icon(cr, col_x + 6.0, label_cy, meter_col, icon_alpha)?;
+        for (col_idx, item) in row.into_iter().enumerate() {
+            let col_x = rect.x + SIDE_PAD + col_idx as f64 * (col_w + COL_GAP);
+            let (meter_col, icon_alpha, fill_alpha) = resource_meter_style(
+                item.fraction,
+                item.available,
+                palette,
+                material,
+                alpha,
+            );
 
-        let val_text = match pct {
-            Some(p) => format!("{p}%"),
-            None => String::from("--"),
-        };
-        let val_w = (measure_text_width(font_family, 11.0, Weight::Semibold, &val_text).ceil()
-            + 2.0)
-            .min(col_w * 0.44);
-        let val_x = col_x + col_w - val_w;
-        let label_x = col_x + 16.0;
-        let label_w = (val_x - 4.0 - label_x).max(12.0);
+            (item.draw_icon)(cr, col_x + 6.0, label_cy, meter_col, icon_alpha)?;
 
-        draw_text_optical_y(
-            cr,
-            font_family,
-            10.5,
-            Weight::Normal,
-            label,
-            label_x,
-            label_cy,
-            label_w,
-            Alignment::Left,
-            true,
-            false,
-            palette.text_suggestion,
-            palette.text_shadow,
-            alpha * 0.90,
-        )?;
-        draw_text_optical_y(
-            cr,
-            font_family,
-            11.0,
-            Weight::Semibold,
-            &val_text,
-            val_x,
-            label_cy,
-            val_w,
-            Alignment::Right,
-            false,
-            true,
-            if pct.is_some() {
-                palette.text_primary
-            } else {
-                palette.text_suggestion
-            },
-            palette.text_shadow,
-            alpha,
-        )?;
+            let label_x = col_x + 16.0;
+            let label_nat_w =
+                measure_text_width(font_family, 10.5, Weight::Normal, item.label).ceil() + 1.0;
+            let max_val_total_w = ((col_w - 16.0 - 4.0) - label_nat_w.min(24.0)).max(col_w * 0.44);
 
-        rounded_rect(cr, col_x, bar_y, col_w, bar_h, bar_h * 0.5);
-        color(cr, palette.divider, 0.14 * alpha);
-        cr.fill()?;
+            let (unit_w, unit_gap) = match item.unit {
+                Some(u) => (
+                    measure_text_width(font_family, 8.5, Weight::Normal, u).ceil() + 1.0,
+                    2.0,
+                ),
+                None => (0.0, 0.0),
+            };
+            let num_nat_w =
+                measure_text_width(font_family, 11.0, Weight::Semibold, &item.value).ceil() + 2.0;
+            let total_val_w = (num_nat_w + unit_gap + unit_w).min(max_val_total_w);
+            let val_block_x = col_x + col_w - total_val_w;
+            let label_w = (val_block_x - 4.0 - label_x).max(12.0);
 
-        if let Some(p) = pct {
-            let frac = f64::from(p.min(100)) / 100.0;
-            let fill_w = (col_w * frac).max(if frac > 0.0 { bar_h } else { 0.0 });
-            if fill_w > 0.5 {
-                rounded_rect(cr, col_x, bar_y, fill_w, bar_h, bar_h * 0.5);
-                color(cr, meter_col, fill_alpha);
-                cr.fill()?;
+            draw_text_optical_y(
+                cr,
+                font_family,
+                10.5,
+                Weight::Normal,
+                item.label,
+                label_x,
+                label_cy,
+                label_w,
+                Alignment::Left,
+                true,
+                false,
+                palette.text_suggestion,
+                palette.text_shadow,
+                alpha * 0.90,
+            )?;
+
+            let num_w = (total_val_w - unit_gap - unit_w).max(8.0);
+            draw_text_optical_y(
+                cr,
+                font_family,
+                11.0,
+                Weight::Semibold,
+                &item.value,
+                val_block_x,
+                label_cy,
+                num_w,
+                Alignment::Right,
+                false,
+                true,
+                if item.available {
+                    palette.text_primary
+                } else {
+                    palette.text_suggestion
+                },
+                palette.text_shadow,
+                alpha,
+            )?;
+
+            if let Some(u) = item.unit {
+                draw_text_optical_y(
+                    cr,
+                    font_family,
+                    8.5,
+                    Weight::Normal,
+                    u,
+                    col_x + col_w - unit_w,
+                    label_cy + 0.9,
+                    unit_w,
+                    Alignment::Right,
+                    false,
+                    false,
+                    palette.text_suggestion,
+                    palette.text_shadow,
+                    alpha * 0.82,
+                )?;
+            }
+
+            rounded_rect(cr, col_x, bar_y, col_w, bar_h, bar_h * 0.5);
+            color(cr, palette.divider, 0.14 * alpha);
+            cr.fill()?;
+
+            if item.available {
+                let frac = item.fraction.clamp(0.0, 1.0);
+                let fill_w = (col_w * frac).max(if item.active_min_cap { bar_h } else { 0.0 });
+                if fill_w > 0.5 {
+                    rounded_rect(cr, col_x, bar_y, fill_w, bar_h, bar_h * 0.5);
+                    color(cr, meter_col, fill_alpha);
+                    cr.fill()?;
+                }
             }
         }
     }
@@ -3605,21 +4209,55 @@ fn draw_battery_strip(
     Ok(())
 }
 
+fn resource_meter_style(
+    fraction: f64,
+    available: bool,
+    palette: &Palette,
+    material: Material,
+    alpha: f64,
+) -> (Rgb, f64, f64) {
+    let frac = if available {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let warm_t = smoothstep(0.55, 0.80, frac);
+    let danger_t = smoothstep(0.80, 0.96, frac);
+    let danger_col = StatusAccent::LowBattery.rgb(palette);
+    let meter_col = lerp_rgb(
+        lerp_rgb(palette.text_suggestion, palette.accent_windows, warm_t),
+        danger_col,
+        danger_t,
+    );
+    let base_fill_alpha = if material.high_contrast { 0.85 } else { 0.68 };
+    let icon_alpha = lerp(lerp(0.90, 0.97, warm_t), 1.0, danger_t) * alpha;
+    let fill_alpha = lerp(lerp(base_fill_alpha, 0.86, warm_t), 0.96, danger_t) * alpha;
+    (meter_col, icon_alpha, fill_alpha)
+}
+
+fn format_fan_rpm_number(rpm: u32) -> String {
+    if rpm >= 10_000 {
+        format!("{:.1}k", f64::from(rpm) / 1000.0)
+    } else {
+        rpm.to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_power_button(
     cr: &Context,
     rect: Rect,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.92, 0.92);
+        cr.scale(press_scale(0.92, press), press_scale(0.92, press));
         cr.translate(-cx, -cy);
     }
 
@@ -3661,16 +4299,16 @@ fn draw_pin_button(
     rect: Rect,
     pinned: bool,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.92, 0.92);
+        cr.scale(press_scale(0.92, press), press_scale(0.92, press));
         cr.translate(-cx, -cy);
     }
 
@@ -4225,6 +4863,112 @@ fn draw_storage_icon(
     cr.new_sub_path();
     cr.arc(cx + 2.4, cy + 2.5, 0.85, 0.0, TAU);
     cr.fill()?;
+    cr.restore()
+}
+
+fn draw_temp_icon(
+    cr: &Context,
+    cx: f64,
+    cy: f64,
+    col: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    color(cr, col, alpha);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    cr.set_line_width(1.25);
+
+    // Compact thermometer matching the 10px optical height of CPU/RAM/Storage icons.
+    cr.move_to(cx - 1.45, cy + 1.1);
+    cr.line_to(cx - 1.45, cy - 3.6);
+    cr.arc(cx, cy - 3.6, 1.45, PI, 0.0);
+    cr.line_to(cx + 1.45, cy + 1.1);
+    cr.arc(cx, cy + 2.8, 2.45, -0.68, PI + 0.68);
+    cr.close_path();
+    cr.stroke()?;
+
+    cr.new_sub_path();
+    cr.arc(cx, cy + 2.8, 1.1, 0.0, TAU);
+    cr.fill()?;
+
+    cr.set_line_width(1.15);
+    cr.move_to(cx, cy + 2.0);
+    cr.line_to(cx, cy - 2.0);
+    cr.stroke()?;
+    cr.restore()
+}
+
+fn draw_gpu_icon(
+    cr: &Context,
+    cx: f64,
+    cy: f64,
+    col: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    color(cr, col, alpha);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_join(LineJoin::Round);
+    cr.set_line_width(1.3);
+
+    // Discrete graphics card shroud + cooling fan + heatsink vents + PCIe edge connector.
+    rounded_rect(cr, cx - 5.1, cy - 3.6, 10.2, 6.2, 1.4);
+    cr.stroke()?;
+
+    // Cooler fan ring & hub on left side of shroud.
+    cr.set_line_width(1.15);
+    cr.new_sub_path();
+    cr.arc(cx - 1.5, cy - 0.5, 1.8, 0.0, TAU);
+    cr.stroke()?;
+    cr.new_sub_path();
+    cr.arc(cx - 1.5, cy - 0.5, 0.6, 0.0, TAU);
+    cr.fill()?;
+
+    // Two vent accents on right side of shroud.
+    cr.set_line_width(1.1);
+    cr.move_to(cx + 1.8, cy - 1.4);
+    cr.line_to(cx + 3.4, cy - 1.4);
+    cr.move_to(cx + 1.8, cy + 0.5);
+    cr.line_to(cx + 3.4, cy + 0.5);
+    cr.stroke()?;
+
+    // Bottom PCIe edge contact strip.
+    cr.set_line_width(1.2);
+    cr.move_to(cx - 3.0, cy + 4.0);
+    cr.line_to(cx + 1.8, cy + 4.0);
+    cr.stroke()?;
+    cr.restore()
+}
+
+fn draw_fan_icon(
+    cr: &Context,
+    cx: f64,
+    cy: f64,
+    col: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    color(cr, col, alpha);
+    cr.translate(cx, cy);
+
+    // 3 symmetrical curved blades around a crisp hub (reads cleanly at 10px scale).
+    for k in 0..3 {
+        cr.save()?;
+        cr.rotate(f64::from(k) * (TAU / 3.0));
+        cr.move_to(0.55, -1.25);
+        cr.curve_to(2.85, -1.55, 3.25, -4.75, 0.25, -5.0);
+        cr.curve_to(-1.55, -4.85, -1.35, -2.25, -0.75, -1.15);
+        cr.close_path();
+        cr.fill()?;
+        cr.restore()?;
+    }
+
+    // Center hub ring.
+    cr.set_line_width(1.15);
+    cr.new_sub_path();
+    cr.arc(0.0, 0.0, 1.2, 0.0, TAU);
+    cr.stroke()?;
     cr.restore()
 }
 
@@ -4956,7 +5700,9 @@ mod tests {
                     transfer: TransferPanel::default(),
                     status: StatusPanel::default(),
                     tray: TrayPanel::default(),
+                    charge: SilkMotion::at(0.78),
                     inline_error: None,
+            changes: Changes::default(),
                 };
                 let motion = Motion::new(clock_pill_w, ws_pill_w, &[1, 2, 3, 4], 2, 1_000, false);
                 draw_header(
@@ -5028,7 +5774,9 @@ mod tests {
                 transfer: TransferPanel::default(),
                 status: StatusPanel::default(),
                 tray: TrayPanel::default(),
+                charge: SilkMotion::at(0.78),
                 inline_error: None,
+            changes: Changes::default(),
             };
             let mut motion = Motion::new(caff_pill_w, caff_ws_w, &[1, 2, 3, 4], 2, 1_000, false);
             motion.set_caffeine(true, false);
@@ -5252,18 +6000,24 @@ mod tests {
             "battery pct off-center between icon and track: ink_cx={ink_cx:.2}, slot_mid={slot_mid:.2}"
         );
 
-        // End-to-end smoke render of draw_battery_strip (with CPU/RAM/Storage) and draw_header.
-        let strip_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 400).unwrap();
+        // End-to-end smoke render of draw_battery_strip (with performance switch + CPU/RAM/Storage) and draw_header.
+        let strip_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 460).unwrap();
         {
             let cr = Context::new(&strip_surf).unwrap();
             configure_crisp_context(&cr);
             let demo = SystemSnapshot::demo();
+            let mut m = Motion::new(84.0, 178.0, &[1, 2, 3, 4], 2, 1_000, false);
+            m.set_power_profile_index(demo.power_profile.active_index(), false);
             draw_battery_strip(
                 &cr,
                 rect,
                 &demo.battery,
+                &demo.power_profile,
+                None,
                 &demo.resources,
                 pct_w,
+                &SilkMotion::at(0.78),
+                &m,
                 &palette,
                 material,
                 font,
@@ -5294,7 +6048,9 @@ mod tests {
                 transfer: TransferPanel::default(),
                 status: StatusPanel::default(),
                 tray: TrayPanel::default(),
+                charge: SilkMotion::at(0.78),
                 inline_error: None,
+            changes: Changes::default(),
             };
             let mut motion = Motion::new(clock_pill_w, ws_pill_w, &[1, 2, 3, 4], 1, 1_000, false);
             motion.set_workspace(&[1, 2, 3, 4], 1, 2, true, false);
@@ -5337,6 +6093,52 @@ mod tests {
     }
 
     #[test]
+    fn power_profile_switch_segments_fit_under_battery_and_hit_cleanly() {
+        let batt = bento_rects().battery;
+        let track = power_profile_track_rect(batt);
+        // Directly below the battery row (y=20) and above the divider (y=76.5).
+        assert!(track.y > batt.y + 26.0);
+        assert!(track.y + track.h < batt.y + 76.0);
+        assert!(track.x >= batt.x + SIDE_PAD - 0.01);
+        assert!(track.x + track.w <= batt.x + batt.w - SIDE_PAD + 0.01);
+
+        // Battery bar row and both resource telemetry rows remain non-interactive.
+        assert_eq!(hit_power_profile_switch(batt, 3, batt.x + 60.0, batt.y + 20.0), None);
+        assert_eq!(hit_power_profile_switch(batt, 3, batt.x + 60.0, batt.y + 95.0), None);
+        assert_eq!(hit_power_profile_switch(batt, 3, batt.x + 60.0, batt.y + 130.0), None);
+
+        // Progressive severity ramp stays calm <= 55%, warms 55..80%, and reaches full danger >= 96%.
+        let palette = Palette::default();
+        let mat = Material {
+            translucency: 80,
+            compositor_blur: false,
+            high_contrast: false,
+        };
+        let (calm_col, _, calm_fill) = resource_meter_style(0.40, true, &palette, mat, 1.0);
+        let (warn_col, _, warn_fill) = resource_meter_style(0.80, true, &palette, mat, 1.0);
+        let (danger_col, _, danger_fill) = resource_meter_style(0.98, true, &palette, mat, 1.0);
+        assert_eq!(calm_col, palette.text_suggestion);
+        assert_eq!(warn_col, palette.accent_windows);
+        assert_eq!(danger_col, StatusAccent::LowBattery.rgb(&palette));
+        assert!(calm_fill < warn_fill && warn_fill < danger_fill);
+
+        for count in [2usize, 3usize] {
+            let mut prev_right = track.x;
+            for idx in 0..count {
+                let seg = power_profile_segment_rect(track, count, idx);
+                assert!(seg.x >= prev_right - 0.01);
+                assert!(seg.x + seg.w <= track.x + track.w - POWER_TRACK_PAD + 0.01);
+                let (cx, cy) = seg.center();
+                assert_eq!(
+                    hit_power_profile_switch(batt, count, cx, cy),
+                    Some(ControlId::PowerProfile(idx))
+                );
+                prev_right = seg.x + seg.w;
+            }
+        }
+    }
+
+    #[test]
     fn renders_expanded_bento_with_system_telemetry() {
         let font = "Sans";
         let palette = Palette::default();
@@ -5358,6 +6160,7 @@ mod tests {
             let pct_w = measure_text_width(font, 12.0, Weight::Semibold, "100%").ceil() + 2.0;
             let clock_pill_w = compute_clock_pill_width(clock_only_w, false);
             let ws_pill_w = compute_ws_pill_width(4, ws_label_w, false);
+            let charge = SilkMotion::at(battery_fraction(&system.battery));
             let data = IslandData {
                 workspaces: WorkspaceState::demo(),
                 system,
@@ -5372,9 +6175,12 @@ mod tests {
                 transfer: TransferPanel::default(),
                 status: StatusPanel::default(),
                 tray: TrayPanel::default(),
+                charge,
                 inline_error: None,
+            changes: Changes::default(),
             };
             let mut motion = Motion::new(clock_pill_w, ws_pill_w, &[1, 2, 3, 4], 2, 1_000, false);
+            motion.set_power_profile_index(data.system.power_profile.active_index(), false);
             motion.set_expanded(true, false);
             let mut pose = motion.pose();
             pose.top_y = pad;
@@ -5393,10 +6199,18 @@ mod tests {
                     font, 1.0,
                 )
                 .unwrap();
-                draw_bento_body(
-                    &cr, left, pose.top_y, &data, &motion, palette, material, font, 1.0,
-                )
-                .unwrap();
+                let frame = Frame {
+                    scale,
+                    screen_center_x: cx,
+                    data: &data,
+                    motion: &motion,
+                    pinned: false,
+                    palette,
+                    material,
+                    font,
+                };
+                cr.translate(left, pose.top_y);
+                frame.paint_body(&cr, 1.0, &mut Cards::default()).unwrap();
             }
             surf
         };
@@ -5448,6 +6262,8 @@ mod tests {
             ram_percent: Some(88),
             storage_percent: Some(100),
             cpu_temp_c: Some(92),
+            gpu_percent: Some(94),
+            fan_speed: Some(FanSpeed::from_rpm(5600, Some(6000))),
         };
         let mut high = render_snapshot(stressed, &palette);
         if let Ok(path) = std::env::var("REISLAND_PREVIEW_HIGH_OUT") {
@@ -5475,6 +6291,8 @@ mod tests {
                 ram_percent: Some(88),
                 storage_percent: Some(96),
                 cpu_temp_c: Some(92),
+                gpu_percent: Some(94),
+                fan_speed: Some(FanSpeed::from_rpm(5600, Some(6000))),
             };
             for theme in reko_lib::appearance::builtin_themes() {
                 if let Ok(pal) = theme.colors.to_palette() {
@@ -5643,7 +6461,6 @@ mod tests {
                     height: card_h + 12.0,
                     radius: 20.0,
                     top_y: y - 6.0,
-                    pop_scale: 1.0,
                     open: 1.0,
                 };
                 shell
@@ -5673,7 +6490,7 @@ mod tests {
                     palette.accent_action,
                     well,
                     0.0,
-                    false,
+                    0.0,
                     &palette,
                     material,
                     font,
@@ -5863,6 +6680,10 @@ mod perf_bench {
         )
     }
 
+    thread_local! {
+        static CARDS: RefCell<Cards> = RefCell::default();
+    }
+
     fn render_full_frame(
         surf: &ImageSurface,
         scale: f64,
@@ -5873,96 +6694,49 @@ mod perf_bench {
         material: Material,
         font: &str,
     ) {
+        render_clipped_frame(
+            surf, None, scale, logical_w, data, motion, palette, material, font,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_clipped_frame(
+        surf: &ImageSurface,
+        clip: Option<(i32, i32, i32, i32)>,
+        scale: f64,
+        logical_w: f64,
+        data: &IslandData,
+        motion: &Motion,
+        palette: &Palette,
+        material: Material,
+        font: &str,
+    ) {
         let cr = Context::new(surf).unwrap();
+        if let Some((x, y, w, h)) = clip {
+            cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+            cr.clip();
+        }
         cr.set_operator(cairo::Operator::Source);
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
         cr.paint().unwrap();
         cr.set_operator(cairo::Operator::Over);
 
-        let pose = motion.pose();
-        if pose.open <= 0.002 {
+        if motion.pose().open <= 0.002 {
             return;
         }
-        let screen_center_x = logical_w * 0.5;
-        let center_x = screen_center_x + pose.x_offset;
-        cr.save().unwrap();
         configure_crisp_context(&cr);
         cr.scale(scale, scale);
-
-        let compact_rim_weight = (1.0 - motion.ws_strip_visibility()).clamp(0.0, 1.0);
-        let status_rim = if data.transfer.active().is_some_and(|t| t.pending) {
-            None
-        } else {
-            data.status.rim_tint(palette, compact_rim_weight)
-        };
-        pose.draw_shell(
-            &cr,
-            screen_center_x,
+        let frame = Frame {
+            scale,
+            screen_center_x: logical_w * 0.5,
+            data,
+            motion,
+            pinned: false,
             palette,
             material,
-            motion.hover_blend(),
-            motion.ws_flash_blend(),
-            status_rim,
-        )
-        .unwrap();
-
-        let shell_x = center_x - pose.width * 0.5;
-        let shell_y = pose.top_y;
-        let inner_r = (pose.radius - 1.0).max(0.0);
-        cr.save().unwrap();
-        rounded_rect(
-            &cr,
-            shell_x + 1.0,
-            shell_y + 1.0,
-            (pose.width - 2.0).max(1.0),
-            (pose.height - 2.0).max(1.0),
-            inner_r,
-        );
-        cr.clip();
-        let shell_cy = shell_y + pose.height * 0.5;
-        if (pose.pop_scale - 1.0).abs() > 1e-4 {
-            cr.translate(center_x, shell_cy);
-            cr.scale(pose.pop_scale, pose.pop_scale);
-            cr.translate(-center_x, -shell_cy);
-        }
-        let (uw, uh) = motion.unscaled_size();
-        let base_left = center_x - uw * 0.5;
-        let base_top = shell_cy - uh * 0.5;
-        let content_alpha = smoothstep(0.08, 0.52, pose.open) * motion.handoff_content_alpha();
-        if content_alpha > 0.004 {
-            draw_header(
-                &cr,
-                base_left,
-                base_top,
-                uw,
-                data,
-                motion,
-                false,
-                palette,
-                material,
-                font,
-                content_alpha,
-            )
-            .unwrap();
-            let body_alpha = content_alpha * motion.expanded_body_alpha();
-            if body_alpha > 0.004 {
-                let dy = (1.0 - motion.expanded_body_alpha()) * -5.0;
-                draw_bento_body(
-                    &cr,
-                    base_left,
-                    base_top + dy,
-                    data,
-                    motion,
-                    palette,
-                    material,
-                    font,
-                    body_alpha,
-                )
-                .unwrap();
-            }
-        }
-        cr.restore().unwrap();
-        cr.restore().unwrap();
+            font,
+        };
+        CARDS.with(|cards| frame.paint(&cr, &mut cards.borrow_mut())).unwrap();
     }
 
     fn base_data(font: &str) -> IslandData {
@@ -5985,7 +6759,456 @@ mod perf_bench {
             transfer: TransferPanel::default(),
             status: StatusPanel::default(),
             tray: TrayPanel::default(),
+            charge: SilkMotion::at(0.78),
             inline_error: None,
+            changes: Changes::default(),
+        }
+    }
+
+    fn charging_menu(font: &str) -> (IslandData, Motion) {
+        let mut data = base_data(font);
+        data.system.battery.kind = BatteryKind::Charging;
+        data.system.battery.detail = String::from("Charging · 48m to full");
+        data.tray.set_items(TrayItem::demo_items(), false);
+        data.charge.retarget(0.78, SilkFlow::Running, true);
+        for _ in 0..300 {
+            data.charge.advance(1.0 / 144.0);
+        }
+        let mut motion = Motion::new(
+            data.clock_pill_width,
+            data.ws_pill_width,
+            &[1, 2, 3, 4],
+            2,
+            1_000,
+            false,
+        );
+        motion.set_expanded_height(data.tray.expanded_height(false), false);
+        motion.set_expanded(true, false);
+        (data, motion)
+    }
+
+    /// The same steps `Island::draw` takes when only the meter was invalidated.
+    fn render_meter_frame(
+        surf: &ImageSurface,
+        scale: f64,
+        data: &IslandData,
+        motion: &Motion,
+        palette: &Palette,
+        material: Material,
+        font: &str,
+    ) {
+        let surface_w = surf.width();
+        let (bar, (x0, y0, x1, y1)) =
+            resting_meter(motion, data, palette, font, surface_w, scale).expect("menu at rest");
+        let cr = Context::new(surf).unwrap();
+        cr.rectangle(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(x1 - x0),
+            f64::from(y1 - y0),
+        );
+        cr.clip();
+        assert!(clip_is_within(&cr, (x0, y0, x1, y1)));
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        cr.paint().unwrap();
+        cr.set_operator(cairo::Operator::Over);
+        configure_crisp_context(&cr);
+        cr.scale(scale, scale);
+        motion
+            .pose()
+            .draw_shell(
+                &cr,
+                f64::from(surface_w) / scale * 0.5,
+                palette,
+                material,
+                motion.hover_blend(),
+                motion.ws_flash_blend(),
+                data.status
+                    .rim_tint(palette, (1.0 - motion.ws_strip_visibility()).clamp(0.0, 1.0)),
+            )
+            .unwrap();
+        repaint_meter(&cr, &bar, &data.charge, palette, material).unwrap();
+    }
+
+    #[test]
+    fn repainting_only_the_meter_matches_a_full_frame() {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material {
+            translucency: 70,
+            compositor_blur: true,
+            high_contrast: false,
+        };
+        for scale in [1.0, 1.2, 1.5, 2.0] {
+            let (mut data, motion) = charging_menu(font);
+            let surface = || {
+                ImageSurface::create(Format::ARgb32, (500.0 * scale) as i32, (520.0 * scale) as i32)
+                    .unwrap()
+            };
+            let logical_w = f64::from(surface().width()) / scale;
+            let mut partial = surface();
+            render_full_frame(
+                &partial, scale, logical_w, &data, &motion, &palette, material, font,
+            );
+            for step in 0..80 {
+                if step == 40 {
+                    data.charge.retarget(0.78, SilkFlow::Drifting, true);
+                }
+                data.charge.advance(1.0 / 144.0);
+                data.changes.mark_meter();
+                render_meter_frame(&partial, scale, &data, &motion, &palette, material, font);
+            }
+            let mut full = surface();
+            render_full_frame(
+                &full, scale, logical_w, &data, &motion, &palette, material, font,
+            );
+            let (a, b) = (partial.data().unwrap(), full.data().unwrap());
+            let worst = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "meter repaint drifted at {scale}x: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn repainting_only_the_battery_card_matches_a_full_frame() {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material {
+            translucency: 70,
+            compositor_blur: true,
+            high_contrast: false,
+        };
+        for scale in [1.0, 1.2, 1.5, 2.0] {
+            let (mut data, motion) = charging_menu(font);
+            let size = ((500.0 * scale) as i32, (520.0 * scale) as i32);
+            let logical_w = f64::from(size.0) / scale;
+            let surface = || ImageSurface::create(Format::ARgb32, size.0, size.1).unwrap();
+            let mut partial = surface();
+            render_full_frame(
+                &partial, scale, logical_w, &data, &motion, &palette, material, font,
+            );
+            data.system.resources.cpu_percent = Some(91);
+            data.system.resources.fan_speed = Some(FanSpeed::from_rpm(5200, None));
+            data.system.battery.percent = 79;
+            data.system.battery.detail = String::from("Charging · 46m to full");
+            data.charge.retarget(0.79, SilkFlow::Running, true);
+            data.charge.advance(1.0 / 144.0);
+            data.changes.mark_meter();
+
+            let r = resting_battery_card(&motion, &data, size.0, scale).expect("menu at rest");
+            let (x0, y0, x1, y1) =
+                widget_area((r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), scale);
+            let clip = (x0, y0, x1 - x0, y1 - y0);
+            render_clipped_frame(
+                &partial, Some(clip), scale, logical_w, &data, &motion, &palette, material, font,
+            );
+            let mut full = surface();
+            render_full_frame(
+                &full, scale, logical_w, &data, &motion, &palette, material, font,
+            );
+            let (a, b) = (partial.data().unwrap(), full.data().unwrap());
+            let worst = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "card repaint drifted at {scale}x: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn charge_meter_moves_only_on_the_charger() {
+        let font = "Sans";
+        let flags = |animate, high_contrast| AppearanceFlags {
+            animate,
+            high_contrast,
+            translucency: 70,
+            blur_enabled: true,
+            ui_scale: 1.0,
+        };
+        let (mut data, motion) = charging_menu(font);
+        assert!(Island::body_visible(&motion) && data.cards_visible());
+
+        for (kind, animate, high_contrast, flowing) in [
+            (BatteryKind::Charging, true, false, true),
+            (BatteryKind::Charging, false, false, false),
+            (BatteryKind::Charging, true, true, false),
+            (BatteryKind::Discharging, true, false, false),
+            (BatteryKind::Full, true, false, true),
+            (BatteryKind::Full, false, false, false),
+            (BatteryKind::Full, true, true, false),
+            (BatteryKind::NotCharging, true, false, false),
+        ] {
+            data.system.battery.kind = kind;
+            data.sync_charge(flags(animate, high_contrast), false);
+            assert_eq!(data.charge.is_animating(), flowing, "{kind:?}");
+        }
+
+        // Unplugging in view folds the ribbons away over a few frames, then stops asking for more.
+        data.system.battery.kind = BatteryKind::Charging;
+        data.sync_charge(flags(true, false), false);
+        data.system.battery.kind = BatteryKind::Discharging;
+        data.sync_charge(flags(true, false), true);
+        assert!(data.charge.advance(1.0 / 144.0));
+        assert!((0..600).any(|_| !data.charge.advance(1.0 / 144.0)));
+    }
+
+    /// Every frame of the island appearing, opening its menu and closing it, with its drawing time.
+    fn lens_frames(scale: f64, mut each: impl FnMut(&Motion, &mut ImageSurface, f64)) {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material { translucency: 60, compositor_blur: true, high_contrast: false };
+        let mut data = base_data(font);
+        data.tray.set_items(TrayItem::demo_items(), false);
+        let mut motion = Motion::new(
+            data.clock_pill_width,
+            data.ws_pill_width,
+            &[1, 2, 3, 4],
+            2,
+            1_000,
+            true,
+        );
+        motion.set_expanded_height(data.tray.expanded_height(false), false);
+        motion.set_power_profile_index(Some(1), false);
+        let (w, h) = ((700.0 * scale) as i32, (700.0 * scale) as i32);
+        let mut surface = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        let logical_w = f64::from(w) / scale;
+        CARDS.with(|cards| *cards.borrow_mut() = Cards::default());
+        for expanded in [false, true, false] {
+            motion.set_expanded(expanded, true);
+            for frame in 0..400 {
+                let moving = motion.advance(1.0 / 144.0, true);
+                let started = Instant::now();
+                render_full_frame(
+                    &surface, scale, logical_w, &data, &motion, &palette, material, font,
+                );
+                each(&motion, &mut surface, started.elapsed().as_secs_f64() * 1000.0);
+                if !moving {
+                    break;
+                }
+                assert!(frame < 399, "the island never came to rest");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_glass_hands_over_to_the_resting_shell_without_a_visible_step() {
+        let mut previous: Option<(bool, Vec<u8>)> = None;
+        let mut handovers = 0;
+        lens_frames(1.2, |motion, surface, _| {
+            let rests = motion.lift() == 0.0;
+            let pixels = surface.data().unwrap().to_vec();
+            if let Some((rested, before)) = &previous
+                && *rested != rests
+                && rests
+            {
+                let step = before.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(step <= 32, "the island jumps by {step} when it comes to rest");
+                handovers += 1;
+            }
+            previous = Some((rests, pixels));
+        });
+        assert_eq!(handovers, 3);
+    }
+
+    #[test]
+    fn repainting_only_what_moved_covers_every_changed_pixel() {
+        let scale = 1.2;
+        let mut previous: Option<(Vec<u8>, Option<(i32, i32, i32, i32)>)> = None;
+        lens_frames(scale, |motion, surface, _| {
+            let (w, h) = (surface.width(), surface.height());
+            let stride = surface.stride() as usize;
+            let area = Island::painted_widget_rect(motion, w, h, scale);
+            let pixels = surface.data().unwrap().to_vec();
+            if let Some((before, earlier)) = &previous {
+                let inside = |x: i32, y: i32| {
+                    [area, *earlier]
+                        .iter()
+                        .flatten()
+                        .any(|r| x >= r.0 && y >= r.1 && x < r.2 && y < r.3)
+                };
+                for (i, (a, b)) in before.iter().zip(&pixels).enumerate() {
+                    let (x, y) = ((i % stride / 4) as i32, (i / stride) as i32);
+                    assert!(a == b || inside(x, y), "pixel {x},{y} changed outside the repaint");
+                }
+            }
+            previous = Some((pixels, area));
+        });
+    }
+
+    #[test]
+    fn cards_drawn_from_their_picture_match_cards_drawn_directly() {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material { translucency: 60, compositor_blur: true, high_contrast: false };
+        for scale in [1.0, 1.2, 1.5, 2.0] {
+            let mut data = base_data(font);
+            data.tray.set_items(TrayItem::demo_items(), false);
+            let mut motion =
+                Motion::new(data.clock_pill_width, data.ws_pill_width, &[1, 2, 3, 4], 2, 1_000, false);
+            motion.set_expanded_height(data.tray.expanded_height(false), false);
+            motion.set_expanded(true, false);
+            let size = (500.0 * scale) as i32;
+            let draw = |data: &IslandData, motion: &Motion| {
+                let mut surface = ImageSurface::create(Format::ARgb32, size, size).unwrap();
+                let logical_w = f64::from(size) / scale;
+                render_full_frame(&surface, scale, logical_w, data, motion, &palette, material, font);
+                surface.data().unwrap().to_vec()
+            };
+            // Change one thing after another and compare with a picture started from nothing.
+            let steps: [&dyn Fn(&mut IslandData, &mut Motion); 6] = [
+                &|_, _| {},
+                &|_, motion| {
+                    motion.set_hovered(true, Some(ControlId::Wifi), true);
+                    motion.advance(0.02, true);
+                },
+                &|_, motion| {
+                    motion.set_pressed(Some(ControlId::Wifi));
+                    motion.advance(0.02, true);
+                },
+                &|data, motion| {
+                    data.caffeine_active = true;
+                    data.changes.mark(Card::Caffeine);
+                    motion.set_caffeine(true, true);
+                    motion.advance(0.05, true);
+                },
+                &|_, motion| {
+                    motion.set_power_profile_index(Some(2), true);
+                    motion.advance(0.05, true);
+                },
+                &|data, _| {
+                    data.system.notifications.count += 1;
+                    data.changes.mark(Card::Notifications);
+                },
+            ];
+            CARDS.with(|cards| *cards.borrow_mut() = Cards::default());
+            for (i, step) in steps.iter().enumerate() {
+                step(&mut data, &mut motion);
+                let updated = draw(&data, &motion);
+                let kept = CARDS.with(|cards| std::mem::take(&mut *cards.borrow_mut()));
+                let fresh = draw(&data, &motion);
+                let worst = updated.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(worst <= 2, "step {i} at {scale}x left something out of date: {worst}");
+                CARDS.with(|cards| *cards.borrow_mut() = kept);
+            }
+        }
+    }
+
+    /// Every frame of a tray menu opening, turning its pages and closing, with its drawing time.
+    fn tray_menu_frames(scale: f64, mut each: impl FnMut(&str, &IslandData, &Motion, &mut ImageSurface, f64)) {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material { translucency: 60, compositor_blur: true, high_contrast: false };
+        let mut data = base_data(font);
+        data.tray.set_items(TrayItem::demo_items(), false);
+        let mut motion =
+            Motion::new(data.clock_pill_width, data.ws_pill_width, &[1, 2, 3, 4], 2, 1_000, false);
+        motion.set_expanded_height(data.tray.expanded_height(false), false);
+        motion.set_expanded(true, false);
+        let mut surface =
+            ImageSurface::create(Format::ARgb32, (420.0 * scale) as i32, (560.0 * scale) as i32).unwrap();
+        let logical_w = f64::from(surface.width()) / scale;
+        let service = data.tray.items[1].service_id.clone();
+        let page = |parent| {
+            let mut page = TrayMenuPage::demo_menu(&service, "Player", parent);
+            if parent == 0 {
+                for i in 0..6 {
+                    let mut extra = page.items[0].clone();
+                    (extra.id, extra.label) = (500 + i, format!("Playlist {i}"));
+                    page.items.push(extra);
+                }
+            }
+            page
+        };
+        CARDS.with(|cards| *cards.borrow_mut() = Cards::default());
+        for what in ["rest", "open", "submenu", "back", "next page", "close"] {
+            match what {
+                "open" => data.tray.open_menu_page(page(0), false, true),
+                "submenu" => data.tray.open_menu_page(page(100), true, true),
+                "back" => data.tray.pop_menu(true),
+                "next page" => assert!(data.tray.step_menu_page(1, true)),
+                "close" => data.tray.close_menu(true),
+                _ => {}
+            }
+            for frame in 0..300 {
+                let moving = data.tray.advance(1.0 / 144.0, true);
+                let started = Instant::now();
+                render_full_frame(&surface, scale, logical_w, &data, &motion, &palette, material, font);
+                each(what, &data, &motion, &mut surface, started.elapsed().as_secs_f64() * 1000.0);
+                if !moving {
+                    break;
+                }
+                assert!(frame < 299, "{what} never came to rest");
+            }
+        }
+    }
+
+    #[test]
+    fn tray_menu_pours_in_and_rests_exactly_like_a_freshly_drawn_one() {
+        for scale in [1.0, 1.2, 2.0] {
+            let mut first = Vec::new();
+            let mut last: Option<(String, Vec<u8>)> = None;
+            let mut poured = 0;
+            tray_menu_frames(scale, |what, data, motion, surface, _| {
+                let pixels = surface.data().unwrap().to_vec();
+                if what == "rest" {
+                    first.clone_from(&pixels);
+                }
+                let resting = !data.tray.page_turning() && matches!(data.tray.menu_blend.value, 0.0 | 1.0);
+                if resting {
+                    // Nothing of the way there may stay behind.
+                    let kept = CARDS.with(|cards| std::mem::take(&mut *cards.borrow_mut()));
+                    let palette = Palette::default();
+                    let material =
+                        Material { translucency: 60, compositor_blur: true, high_contrast: false };
+                    let fresh = ImageSurface::create(Format::ARgb32, surface.width(), surface.height()).unwrap();
+                    let logical_w = f64::from(surface.width()) / scale;
+                    render_full_frame(&fresh, scale, logical_w, data, motion, &palette, material, "Sans");
+                    let mut fresh = fresh;
+                    assert!(pixels == *fresh.data().unwrap(), "{what} at {scale}x left traces");
+                    CARDS.with(|cards| *cards.borrow_mut() = kept);
+                    if let Some((_, before)) = last.as_ref().filter(|(w, _)| w == what) {
+                        let step = before.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        assert!(step <= 24, "{what} at {scale}x jumps by {step} at the end");
+                    }
+                } else {
+                    poured += 1;
+                }
+                last = Some((what.to_owned(), pixels));
+            });
+            assert!(poured > 120, "{poured}");
+            assert!(last.unwrap().1 == first, "closing the menu must bring the cards back unchanged");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn tray_menu_frame_times() {
+        for scale in [1.0, 1.2, 2.0] {
+            let mut times = Vec::new();
+            for _ in 0..4 {
+                tray_menu_frames(scale, |_, _, _, _, ms| times.push(ms));
+            }
+            times.sort_by(f64::total_cmp);
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+            println!("scale {scale}: mean {mean:.2} ms, 99% under {:.2} ms, worst {:.2} ms", at(0.99), at(1.0));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn lens_frame_times() {
+        for scale in [1.0, 1.2, 2.0] {
+            let mut times = Vec::new();
+            for _ in 0..4 {
+                lens_frames(scale, |_, _, ms| times.push(ms));
+            }
+            times.sort_by(f64::total_cmp);
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+            println!(
+                "scale {scale}: mean {mean:.2} ms, 99% under {:.2} ms, worst {:.2} ms over {} frames",
+                at(0.99),
+                at(1.0),
+                times.len()
+            );
         }
     }
 
@@ -6004,7 +7227,7 @@ mod perf_bench {
         let mut results = Vec::new();
         let mut diffs = Vec::new();
 
-        for (scale_tag, scale) in [("1x", 1.0_f64), ("2x", 2.0_f64)] {
+        for (scale_tag, scale) in [("1x", 1.0_f64), ("1.2x", 1.2_f64), ("2x", 2.0_f64)] {
             let px_w = (logical_w * scale) as i32;
             let px_h = (logical_h * scale) as i32;
             let mut surf = ImageSurface::create(Format::ARgb32, px_w, px_h).unwrap();
@@ -6087,6 +7310,47 @@ mod perf_bench {
                 }));
                 render_full_frame(&surf, scale, logical_w, &data, &motion, &palette, material, font);
                 golden(&name, &mut surf, &mut diffs);
+            }
+
+            // 3b. charging menu: a full frame, then the meter-only frame used while it flows
+            {
+                let (mut data, motion) = charging_menu(font);
+                let name = format!("expanded_bento_charging_full_{scale_tag}");
+                results.push(run_bench(&name, 15, 200, |_| {
+                    data.charge.advance(1.0 / 144.0);
+                    data.changes.mark_meter();
+                    render_full_frame(&surf, scale, logical_w, &data, &motion, &palette, material, font);
+                }));
+                let name = format!("battery_card_poll_{scale_tag}");
+                let r = resting_battery_card(&motion, &data, surf.width(), scale).unwrap();
+                let (x0, y0, x1, y1) = widget_area((r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), scale);
+                results.push(run_bench(&name, 15, 200, |_| {
+                    render_clipped_frame(
+                        &surf, Some((x0, y0, x1 - x0, y1 - y0)), scale, logical_w, &data, &motion,
+                        &palette, material, font,
+                    );
+                }));
+                let name = format!("charge_meter_frame_{scale_tag}");
+                results.push(run_bench(&name, 100, 2_000, |_| {
+                    data.charge.advance(1.0 / 144.0);
+                    data.changes.mark_meter();
+                    render_meter_frame(&surf, scale, &data, &motion, &palette, material, font);
+                }));
+            }
+
+            // 3c. the meter-only frame while the battery is full and still plugged in
+            {
+                let (mut data, motion) = charging_menu(font);
+                data.system.battery.kind = BatteryKind::Full;
+                data.system.battery.percent = 100;
+                data.system.battery.detail = String::from("Full · Plugged in");
+                data.charge.retarget(1.0, SilkFlow::Drifting, false);
+                let name = format!("full_meter_frame_{scale_tag}");
+                results.push(run_bench(&name, 100, 2_000, |_| {
+                    data.charge.advance(1.0 / 144.0);
+                    data.changes.mark_meter();
+                    render_meter_frame(&surf, scale, &data, &motion, &palette, material, font);
+                }));
             }
 
             // 4. expanded_bento_morph

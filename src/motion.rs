@@ -7,8 +7,9 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use gtk::cairo::{self, Context, FillRule, LineJoin, RectangleInt, Region};
 use reko_lib::appearance::{lerp_rgb, Palette, Rgb};
 use reko_lib::island_peer::{
-    compute_multi_placement, IslandRole, IslandSlotState, PeerSlot, PlacementConfig,
+    compute_multi_placement, slide_tuning, IslandRole, IslandSlotState, PeerSlot, PlacementConfig,
 };
+use reko_lib::lens::{Edges, Lift, Shape, SpringTuning, GATHER, SPREAD};
 use reko_lib::wayland_blur::clamped_rounded_rect_region;
 
 pub use reko_lib::appearance::Material;
@@ -21,10 +22,11 @@ pub const PILL_HEIGHT: f64 = CIRCLE_SIZE;
 pub const PILL_RADIUS: f64 = PILL_HEIGHT * 0.5;
 
 pub const EXPANDED_WIDTH: f64 = 372.0;
-pub const EXPANDED_HEIGHT: f64 = 372.0;
-pub const MAX_EXPANDED_HEIGHT: f64 = 552.0;
+pub const EXPANDED_HEIGHT: f64 = 442.0;
+pub const MAX_EXPANDED_HEIGHT: f64 = 622.0;
 pub const EXPANDED_RADIUS: f64 = 24.0;
 
+pub const MAX_POWER_PROFILES: usize = 3;
 pub const MAX_TRAY_ITEMS: usize = 24;
 pub const TRAY_MENU_SLOTS: usize = 5;
 
@@ -79,6 +81,7 @@ pub enum ControlId {
     Caffeine,
     Notifications,
     Clipboard,
+    PowerProfile(usize),
     LocalSend,
     Accept,
     Reject,
@@ -112,8 +115,41 @@ pub struct ShellPose {
     pub height: f64,
     pub radius: f64,
     pub top_y: f64,
-    pub pop_scale: f64,
     pub open: f64,
+}
+
+/// Distance and strength of each step of the shell's drop shadow.
+pub const SHADOW_STEPS: [(f64, f64); 3] = [(1.4, 0.85), (4.0, 0.50), (6.6, 0.18)];
+
+/// Colour, opacity and width of the shell's hairline.
+pub fn shell_rim(
+    palette: &Palette,
+    material: Material,
+    hover_blend: f64,
+    flash_blend: f64,
+    status_rim: Option<(Rgb, f64)>,
+) -> (Rgb, f64, f64) {
+    let hover_rim = lerp_rgb(palette.rim_stroke(), palette.text_primary, 0.18 * hover_blend);
+    let ws_rim = lerp_rgb(hover_rim, palette.accent_action, 0.28 * flash_blend);
+    let (rim, status_amt) = match status_rim {
+        Some((col, amt)) => {
+            let a = amt.clamp(0.0, 1.0);
+            (lerp_rgb(ws_rim, col, a), a)
+        }
+        None => (ws_rim, 0.0),
+    };
+    if material.high_contrast {
+        (rim, 1.0, 1.8)
+    } else {
+        let alpha = 0.45 + 0.15 * hover_blend + 0.12 * flash_blend + 0.14 * status_amt;
+        (rim, alpha.min(1.0), 1.0)
+    }
+}
+
+/// Size of a control under the pointer. `full` is its scale when held down, and the release
+/// swings a little past its resting size.
+pub fn press_scale(full: f64, press: f64) -> f64 {
+    1.0 - (1.0 - full) * 1.35 * press
 }
 
 impl ShellPose {
@@ -142,24 +178,10 @@ impl ShellPose {
         let h = self.height;
         let r = self.radius.min(w * 0.5).min(h * 0.5);
 
-        let base_rim = palette.rim_stroke();
-        let hover_rim = lerp_rgb(base_rim, palette.text_primary, 0.18 * hover_blend);
-        let ws_rim = lerp_rgb(hover_rim, palette.accent_action, 0.28 * flash_blend);
-        let (rim, status_amt) = match status_rim {
-            Some((col, amt)) => {
-                let a = amt.clamp(0.0, 1.0);
-                (lerp_rgb(ws_rim, col, a), a)
-            }
-            None => (ws_rim, 0.0),
-        };
-        let rim_alpha = if material.high_contrast {
-            1.0
-        } else {
-            (0.45 + 0.15 * hover_blend + 0.12 * flash_blend + 0.14 * status_amt).min(1.0)
-        };
+        let (rim, rim_alpha, rim_line_w) =
+            shell_rim(palette, material, hover_blend, flash_blend, status_rim);
         let fill_rgb = palette.ring_fill();
         let fill_alpha = material.panel_opacity() * shell_alpha;
-        let rim_line_w: f64 = if material.high_contrast { 1.8 } else { 1.0 };
 
         let mat = cr.matrix();
         let can_cache = self.open >= 0.998
@@ -193,6 +215,8 @@ impl ShellPose {
             let (dsx, dsy) = cr.target().device_scale();
             let eff_sx = mat.xx() * if dsx.is_finite() && dsx > 0.05 { dsx } else { 1.0 };
             let eff_sy = mat.yy() * if dsy.is_finite() && dsy > 0.05 { dsy } else { 1.0 };
+            // Whole pixels at every scale, so the copy lands exactly where the shell was asked for.
+            let (pad_x, pad_y) = ((PAD * eff_sx).ceil() / eff_sx, (PAD * eff_sy).ceil() / eff_sy);
             let x_floor = (x * eff_sx).floor() / eff_sx;
             let y_floor = (y * eff_sy).floor() / eff_sy;
             let x_sub = x - x_floor;
@@ -226,16 +250,16 @@ impl ShellPose {
                     }
                     return Ok(vec[0].1.clone());
                 }
-                let dev_w = ((w + PAD * 2.0).ceil() * eff_sx).ceil().max(1.0) as i32;
-                let dev_h = ((h + PAD * 2.0 + 4.0).ceil() * eff_sy).ceil().max(1.0) as i32;
+                let dev_w = ((w + pad_x * 2.0).ceil() * eff_sx).ceil().max(1.0) as i32;
+                let dev_h = ((h + pad_y * 2.0 + 4.0).ceil() * eff_sy).ceil().max(1.0) as i32;
                 let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, dev_w, dev_h)?;
                 surf.set_device_scale(eff_sx, eff_sy);
                 {
                     let ctx = Context::new(&surf)?;
                     Self::draw_shell_uncached(
                         &ctx,
-                        PAD + x_sub,
-                        PAD + y_sub,
+                        pad_x + x_sub,
+                        pad_y + y_sub,
                         w,
                         h,
                         r,
@@ -255,7 +279,7 @@ impl ShellPose {
                 Ok(surf)
             })?;
             cr.save()?;
-            cr.set_source_surface(&surf, x_floor - PAD, y_floor - PAD)?;
+            cr.set_source_surface(&surf, x_floor - pad_x, y_floor - pad_y)?;
             cr.source().set_filter(gtk::cairo::Filter::Nearest);
             cr.paint()?;
             return cr.restore();
@@ -310,7 +334,7 @@ impl ShellPose {
         cr.set_fill_rule(FillRule::Winding);
         cr.set_line_join(LineJoin::Round);
         cr.set_line_width(2.8);
-        for (expand, weight) in [(1.4, 0.85), (4.0, 0.50), (6.6, 0.18)] {
+        for (expand, weight) in SHADOW_STEPS {
             cr.new_path();
             rounded_rect(
                 cr,
@@ -389,6 +413,8 @@ pub struct Motion {
     // Multi-island peer sync (JAMeWi / JANODI)
     x_offset: Spring,
     top_y: Spring,
+    /// Spring of `x_offset`, at the pace of the island that changed.
+    slide: SpringTuning,
     shown_at_us: u64,
     peers: Vec<PeerSlot>,
     max_half_span: f64,
@@ -399,6 +425,7 @@ pub struct Motion {
     width: Spring,
     height: Spring,
     expand: Spring,
+    lift: Lift,
     clock_pill_width: f64,
     ws_pill_width: f64,
     expanded_height: f64,
@@ -410,7 +437,9 @@ pub struct Motion {
     ws_capsule_width: Spring,
     ws_dots: Vec<WorkspaceDotAnim>,
     active_ws_id: i32,
-    active_dot_x: Spring,
+    /// The drop marking the active workspace, from its left to its right side.
+    dot: Edges,
+    dot_lift: Lift,
     ws_flash: Spring,
     ws_flash_hold: f64,
     ws_flash_dir: f64,
@@ -420,11 +449,18 @@ pub struct Motion {
     // Caffeinator state blend (no ambient loop — stops ticking completely once settled)
     caffeine_blend: Spring,
 
+    // Power profile segmented thumb glide + presence blend
+    power_profile_thumb: Spring,
+    power_profile_thumb_active: Spring,
+    /// Sides of the gliding thumb in segments.
+    thumb: Edges,
+    thumb_lift: Lift,
+
     // ReCircles morph handoff (hide ReIsland seamlessly while ReCircles owns the glass shell)
     handoff_state: HandoffState,
     handoff_content: Spring,
 
-    // Interactive focus springs (note: Battery is read-only and intentionally absent)
+    // Interactive focus springs
     hover_focus: Spring,
     power_focus: Spring,
     pin_focus: Spring,
@@ -433,6 +469,7 @@ pub struct Motion {
     caffeine_focus: Spring,
     notifications_focus: Spring,
     clipboard_focus: Spring,
+    power_profile_focus: [Spring; MAX_POWER_PROFILES],
     localsend_focus: Spring,
     accept_focus: Spring,
     reject_focus: Spring,
@@ -447,7 +484,23 @@ pub struct Motion {
     tray_menu_next_focus: Spring,
     hovered_control: Option<ControlId>,
     pressed_control: Option<ControlId>,
+    /// Depth of the last press, `1.0` when held. It outlives the press to spring back.
+    press: Spring,
+    press_control: Option<ControlId>,
 }
+
+/// Radius of the drop marking the active workspace.
+const WS_DROP_RADIUS: f64 = 5.45;
+
+fn dot_edges(x: f64) -> Edges {
+    Edges::at(x - WS_DROP_RADIUS, x + WS_DROP_RADIUS)
+}
+
+/// Where the first bead of the island waits behind the edge of the screen.
+const DROP_FROM_Y: f64 = -58.0;
+
+/// Lift of the glass when ReCircles hands it back.
+const HANDOFF_LIFT: f64 = 0.5;
 
 impl Motion {
     pub fn new(
@@ -498,7 +551,16 @@ impl Motion {
         let active_x = workspace_dot_local_x(count, active_idx);
         Self {
             x_offset: Spring::at(0.0),
-            top_y: Spring::at(SURFACE_TOP),
+            top_y: if animate {
+                Spring {
+                    value: DROP_FROM_Y,
+                    velocity: 0.0,
+                    goal: SURFACE_TOP,
+                }
+            } else {
+                Spring::at(SURFACE_TOP)
+            },
+            slide: SPREAD,
             shown_at_us,
             peers: Vec::new(),
             max_half_span: 580.0,
@@ -507,6 +569,7 @@ impl Motion {
             width,
             height: Spring::at(PILL_HEIGHT),
             expand: Spring::at(0.0),
+            lift: Lift::default(),
             clock_pill_width: clock_w,
             ws_pill_width: ws_w,
             expanded_height: EXPANDED_HEIGHT,
@@ -516,13 +579,18 @@ impl Motion {
             ws_capsule_width: Spring::at(workspace_capsule_width(count)),
             ws_dots,
             active_ws_id: active_ws,
-            active_dot_x: Spring::at(active_x),
+            dot: dot_edges(active_x),
+            dot_lift: Lift::default(),
             ws_flash: Spring::at(0.0),
             ws_flash_hold: 0.0,
             ws_flash_dir: 1.0,
             ws_flash_number: active_ws,
             ws_pulse: 1.0,
             caffeine_blend: Spring::at(0.0),
+            power_profile_thumb: Spring::at(0.0),
+            power_profile_thumb_active: Spring::at(0.0),
+            thumb: Edges::at(0.0, 1.0),
+            thumb_lift: Lift::default(),
             handoff_state: HandoffState::Visible,
             handoff_content: Spring::at(1.0),
             hover_focus: Spring::at(0.0),
@@ -533,6 +601,7 @@ impl Motion {
             caffeine_focus: Spring::at(0.0),
             notifications_focus: Spring::at(0.0),
             clipboard_focus: Spring::at(0.0),
+            power_profile_focus: [Spring::at(0.0); MAX_POWER_PROFILES],
             localsend_focus: Spring::at(0.0),
             accept_focus: Spring::at(0.0),
             reject_focus: Spring::at(0.0),
@@ -547,6 +616,8 @@ impl Motion {
             tray_menu_next_focus: Spring::at(0.0),
             hovered_control: None,
             pressed_control: None,
+            press: Spring::at(0.0),
+            press_control: None,
         }
     }
 
@@ -622,7 +693,6 @@ impl Motion {
             height: PILL_HEIGHT,
             radius: PILL_RADIUS,
             top_y: placement.top_y,
-            pop_scale: 1.0,
             open: 1.0,
         }
     }
@@ -658,8 +728,10 @@ impl Motion {
         self.width.snap(self.clock_pill_width);
         self.height.snap(PILL_HEIGHT);
         self.handoff_content.snap(0.0);
+        self.lift.snap_to_rest();
         self.hovered_control = None;
         self.pressed_control = None;
+        self.press.snap(0.0);
         self.hover_focus.snap(0.0);
         self.power_focus.snap(0.0);
         self.pin_focus.snap(0.0);
@@ -668,6 +740,9 @@ impl Motion {
         self.caffeine_focus.snap(0.0);
         self.notifications_focus.snap(0.0);
         self.clipboard_focus.snap(0.0);
+        for s in &mut self.power_profile_focus {
+            s.snap(0.0);
+        }
         self.localsend_focus.snap(0.0);
         self.accept_focus.snap(0.0);
         self.reject_focus.snap(0.0);
@@ -719,6 +794,8 @@ impl Motion {
         self.open.snap(1.0);
         let mut moving = self.recompute_peer_placement(false, animate);
         if animate {
+            // Take the glass over as lifted as ReCircles leaves it, then let it settle.
+            self.lift.set(HANDOFF_LIFT);
             self.handoff_content = Spring {
                 value: 0.0,
                 velocity: 0.0,
@@ -753,6 +830,8 @@ impl Motion {
                 self.pill_hold = PILL_EXPAND_DELAY;
                 self.initial_pill_expand = true;
                 let _ = self.recompute_peer_placement(true, true);
+                self.top_y.value = DROP_FROM_Y;
+                self.top_y.velocity = 0.0;
                 true
             } else {
                 self.open.snap(1.0);
@@ -795,6 +874,7 @@ impl Motion {
         if unchanged {
             return false;
         }
+        self.slide = slide_tuning(&self.peers, &sanitized);
         self.peers = sanitized;
         self.recompute_peer_placement(false, animate)
     }
@@ -834,8 +914,55 @@ impl Motion {
         smoothstep(0.0, 1.0, self.expand.value.clamp(0.0, 1.0))
     }
 
+    /// The cards come into focus where they will rest while the glass is still opening.
     pub fn expanded_body_alpha(&self) -> f64 {
-        smoothstep(0.36, 0.96, self.expand.value.clamp(0.0, 1.0))
+        smoothstep(0.30, 0.92, self.expand_blend())
+    }
+
+    pub fn expanded_body_scale(&self) -> f64 {
+        lerp(0.93, 1.0, self.expand_blend())
+    }
+
+    /// Where the open menu rests: its horizontal offset and top edge.
+    pub fn resting_place(&self) -> (f64, f64) {
+        (self.x_offset.goal, self.top_y.goal)
+    }
+
+    /// How far the glass has lifted, `0.0` at rest.
+    pub fn lift(&self) -> f64 {
+        self.lift.get()
+    }
+
+    /// Outline of the moving glass. Speed swells the side that leads and thins the pill.
+    pub fn lens_shape(&self, screen_center_x: f64) -> Shape {
+        let pose = self.pose();
+        let (vw, vh) = (self.width.velocity, self.height.velocity);
+        let vx = self.x_offset.velocity.abs();
+        let expand = self.expand.value;
+        let compact = 1.0 - smoothstep(0.05, 0.45, expand);
+        let thin = ((vw.abs() + vx * 0.6) * 0.0052).min(7.0) * compact;
+        let fall = (self.top_y.velocity.abs() * 0.022).min(13.0);
+        let width = (pose.width - fall * 0.75).max(20.0);
+        let height = (pose.height - thin + fall).max(20.0);
+        let half = width.min(height) * 0.5;
+        // Rounder in motion, less so once the menu is nearly open.
+        let round = 0.72 * self.lift.get() * lerp(1.0, 0.16, smoothstep(0.45, 0.90, expand));
+        Shape {
+            cx: screen_center_x + pose.x_offset,
+            cy: pose.top_y + pose.height * 0.5,
+            width,
+            height,
+            radius: lerp(pose.radius, half.min(66.0).max(pose.radius), round).min(half),
+            hole: 0.0,
+            top: 0.0,
+            bottom: (vh * 0.0088).clamp(-13.0, 22.0).min(width * 0.055),
+            side: (vw * 0.0040 - vh * 0.0005).clamp(-3.0, 9.0).min(height * 0.055),
+        }
+    }
+
+    /// Strength of the content fade along the travelling bottom edge.
+    pub fn bottom_fade(&self) -> f64 {
+        (self.height.velocity.abs() * 0.00055).min(1.0)
     }
 
     pub fn right_content_alpha(&self) -> f64 {
@@ -870,7 +997,12 @@ impl Motion {
     }
 
     pub fn active_dot_x(&self) -> f64 {
-        self.active_dot_x.value
+        self.dot.middle()
+    }
+
+    /// Half the stretch of the active drop beyond a circle, and its lift.
+    pub fn active_dot_glide(&self) -> (f64, f64) {
+        (self.dot.length() * 0.5 - WS_DROP_RADIUS, self.dot_lift.get())
     }
 
     pub fn ws_flash_blend(&self) -> f64 {
@@ -893,6 +1025,19 @@ impl Motion {
         self.caffeine_blend.value.clamp(0.0, 1.0)
     }
 
+    pub fn power_profile_thumb_pos(&self) -> f64 {
+        self.power_profile_thumb.value
+    }
+
+    /// Left side and width of the gliding thumb in segments, and its lift.
+    pub fn power_profile_thumb_glide(&self) -> (f64, f64, f64) {
+        (self.thumb.start.value, self.thumb.length(), self.thumb_lift.get())
+    }
+
+    pub fn power_profile_thumb_alpha(&self) -> f64 {
+        self.power_profile_thumb_active.value.clamp(0.0, 1.0)
+    }
+
     pub fn unscaled_size(&self) -> (f64, f64) {
         (
             self.width.value.max(CIRCLE_SIZE * 0.8),
@@ -901,28 +1046,19 @@ impl Motion {
     }
 
     pub fn pose(&self) -> ShellPose {
-        let open = self.open.value.clamp(0.0, 1.0);
-        let (base_w, base_h) = self.unscaled_size();
-        let pop_scale = lerp(0.62, 1.0, smoothstep(0.0, 0.90, open));
-        let w = base_w * pop_scale;
-        let h = base_h * pop_scale;
-        let base_r = lerp(
+        let (width, height) = self.unscaled_size();
+        let radius = lerp(
             PILL_RADIUS,
             EXPANDED_RADIUS,
             smoothstep(0.0, 0.85, self.expand.value.clamp(0.0, 1.0)),
         );
-        let r = (base_r * pop_scale).min(w * 0.5).min(h * 0.5);
-        let center_y = self.top_y.value + base_h * 0.5;
-        let top_y = center_y - h * 0.5;
-
         ShellPose {
             x_offset: self.x_offset.value,
-            width: w,
-            height: h,
-            radius: r,
-            top_y,
-            pop_scale,
-            open,
+            width,
+            height,
+            radius: radius.min(width * 0.5).min(height * 0.5),
+            top_y: self.top_y.value,
+            open: self.open.value.clamp(0.0, 1.0),
         }
     }
 
@@ -948,8 +1084,7 @@ impl Motion {
         }
         let mut moving = false;
         if !self.expanded && self.pill_hold == 0.0 {
-            let target = self.active_compact_width();
-            moving |= self.width.retarget(target, animate);
+            moving |= self.retarget_pill(self.active_compact_width(), animate);
         }
         moving |= self.recompute_peer_placement(false, animate);
         moving
@@ -976,6 +1111,7 @@ impl Motion {
             return false;
         }
         self.expanded = expanded;
+        self.slide = if expanded { SPREAD } else { GATHER };
         self.pill_hold = 0.0;
         self.initial_pill_expand = false;
         let mut moving = if expanded {
@@ -993,8 +1129,35 @@ impl Motion {
         moving
     }
 
+    /// Resize the pill. Its neighbours and its own position keep the same pace.
+    fn retarget_pill(&mut self, width: f64, animate: bool) -> bool {
+        self.slide = if width > self.width.value { SPREAD } else { GATHER };
+        self.width.retarget(width, animate)
+    }
+
     pub fn set_caffeine(&mut self, active: bool, animate: bool) -> bool {
         self.caffeine_blend.retarget(f64::from(active), animate)
+    }
+
+    pub fn set_power_profile_index(&mut self, index: Option<usize>, animate: bool) -> bool {
+        match index {
+            Some(idx) => {
+                let target = (idx.min(MAX_POWER_PROFILES - 1)) as f64;
+                let was_hidden = self.power_profile_thumb_active.goal < 0.5
+                    && self.power_profile_thumb_active.value < 0.05;
+                self.thumb.aim(target, target + 1.0);
+                let pos_moving = if was_hidden || !animate {
+                    self.power_profile_thumb.snap(target);
+                    self.thumb.snap();
+                    false
+                } else {
+                    self.power_profile_thumb.retarget(target, true)
+                };
+                let alpha_moving = self.power_profile_thumb_active.retarget(1.0, animate);
+                pos_moving || alpha_moving
+            }
+            None => self.power_profile_thumb_active.retarget(0.0, animate),
+        }
     }
 
     /// Update visible workspaces with directional left/right enter/exit springs for newly created
@@ -1107,9 +1270,10 @@ impl Motion {
             .find(|d| d.id == next_ws)
             .map_or(active_target_x, |d| d.slot_x.value);
         if animate {
-            moving |= self.active_dot_x.retarget(active_live_x, true);
+            self.aim_dot(active_live_x);
+            moving = true;
         } else {
-            self.active_dot_x.snap(active_target_x);
+            self.dot = dot_edges(active_target_x);
         }
 
         if flash_clock && !self.is_hidden_for_recircles() && !self.is_handoff_pending() {
@@ -1121,7 +1285,7 @@ impl Motion {
             if !self.expanded {
                 self.pill_hold = 0.0;
                 self.initial_pill_expand = false;
-                let _ = self.width.retarget(self.ws_pill_width, animate);
+                let _ = self.retarget_pill(self.ws_pill_width, animate);
                 let _ = self.recompute_peer_placement(false, animate);
             }
             moving = true;
@@ -1167,6 +1331,13 @@ impl Motion {
             &mut self.clipboard_focus,
             control == Some(ControlId::Clipboard),
         );
+        let hovered_power_profile = match control {
+            Some(ControlId::PowerProfile(i)) if i < self.power_profile_focus.len() => Some(i),
+            _ => None,
+        };
+        for (idx, spring) in self.power_profile_focus.iter_mut().enumerate() {
+            set(spring, hovered_power_profile == Some(idx));
+        }
         set(
             &mut self.localsend_focus,
             control == Some(ControlId::LocalSend),
@@ -1235,8 +1406,23 @@ impl Motion {
         self.pressed_control.take()
     }
 
-    pub fn active_pressed(&self, id: ControlId) -> bool {
-        self.pressed_control == Some(id) && self.hovered_control == Some(id)
+    /// How deep a control is pressed: `1.0` when held, below zero while it springs back.
+    pub fn press_depth(&self, id: ControlId) -> f64 {
+        if self.press_control == Some(id) { self.press.value } else { 0.0 }
+    }
+
+    /// Follow the held control, as long as the pointer stays on it.
+    fn aim_press(&mut self) {
+        let held = self.pressed_control.filter(|id| self.hovered_control == Some(*id));
+        if held.is_some() && held != self.press_control {
+            self.press_control = held;
+            self.press.snap(0.0);
+        }
+        self.press.goal = f64::from(held.is_some());
+    }
+
+    fn aim_dot(&mut self, x: f64) {
+        self.dot.aim(x - WS_DROP_RADIUS, x + WS_DROP_RADIUS);
     }
 
     pub fn control_focus(&self, id: ControlId) -> f64 {
@@ -1248,6 +1434,10 @@ impl Motion {
             ControlId::Caffeine => self.caffeine_focus.value.clamp(0.0, 1.0),
             ControlId::Notifications => self.notifications_focus.value.clamp(0.0, 1.0),
             ControlId::Clipboard => self.clipboard_focus.value.clamp(0.0, 1.0),
+            ControlId::PowerProfile(i) => self
+                .power_profile_focus
+                .get(i)
+                .map_or(0.0, |s| s.value.clamp(0.0, 1.0)),
             ControlId::LocalSend => self.localsend_focus.value.clamp(0.0, 1.0),
             ControlId::Accept => self.accept_focus.value.clamp(0.0, 1.0),
             ControlId::Reject => self.reject_focus.value.clamp(0.0, 1.0),
@@ -1306,15 +1496,22 @@ impl Motion {
             dot.slot_x.snap(dot.slot_x.goal);
             dot.presence.snap(dot.presence.goal);
         }
-        let active_goal = self
-            .ws_dots
-            .iter()
-            .find(|d| d.id == self.active_ws_id)
-            .map_or(self.active_dot_x.goal, |d| d.slot_x.goal);
-        self.active_dot_x.snap(active_goal);
+        if let Some(x) = self.ws_dots.iter().find(|d| d.id == self.active_ws_id).map(|d| d.slot_x.goal) {
+            self.aim_dot(x);
+        }
+        self.dot.snap();
+        self.thumb.snap();
+        for lift in [&mut self.lift, &mut self.dot_lift, &mut self.thumb_lift] {
+            lift.snap_to_rest();
+        }
+        self.aim_press();
+        self.press.snap(self.press.goal);
         self.ws_flash.snap(self.ws_flash.goal);
         self.ws_pulse = 1.0;
         self.caffeine_blend.snap(self.caffeine_blend.goal);
+        self.power_profile_thumb.snap(self.power_profile_thumb.goal);
+        self.power_profile_thumb_active
+            .snap(self.power_profile_thumb_active.goal);
         self.hover_focus.snap(self.hover_focus.goal);
         self.power_focus.snap(self.power_focus.goal);
         self.pin_focus.snap(self.pin_focus.goal);
@@ -1323,6 +1520,9 @@ impl Motion {
         self.caffeine_focus.snap(self.caffeine_focus.goal);
         self.notifications_focus.snap(self.notifications_focus.goal);
         self.clipboard_focus.snap(self.clipboard_focus.goal);
+        for s in &mut self.power_profile_focus {
+            s.snap(s.goal);
+        }
         self.localsend_focus.snap(self.localsend_focus.goal);
         self.accept_focus.snap(self.accept_focus.goal);
         self.reject_focus.snap(self.reject_focus.goal);
@@ -1367,7 +1567,7 @@ impl Motion {
                     self.ws_flash.snap(0.0);
                 }
                 if !self.expanded {
-                    let _ = self.width.retarget(self.clock_pill_width, animate);
+                    let _ = self.retarget_pill(self.clock_pill_width, animate);
                     let _ = self.recompute_peer_placement(false, animate);
                 }
             }
@@ -1378,24 +1578,25 @@ impl Motion {
             return self.ws_flash_hold > 0.0;
         }
 
-        // Critically damped Continuous navigation morph:
-        // - Open: paired omega = 30.0 (zero overshoot, zero text wobble)
-        // - Close: asymmetric snappier omega = 36.0
-        // - Initial circle->pill pop-out: subtle spring settle (omega = 24.0, zeta = 0.88)
-        let (w_omega, w_zeta, h_omega, expand_omega) = if self.expanded {
-            (30.0, 1.0, 30.0, 30.0)
-        } else if self.pill_hold > 0.0 {
-            (30.0, 1.0, 30.0, 32.0)
-        } else if self.expand.value > 0.02 {
-            (36.0, 1.0, 36.0, 36.0)
+        let (width, height, expand_omega) = if self.expanded {
+            // The sides part first, then the glass pours down.
+            (SPREAD, (14.5, 0.76), 15.0)
+        } else if self.expand.value > 0.02 || self.height.value > PILL_HEIGHT + 4.0 {
+            // Drawn back up first, then gathered in. Quicker, and it hardly rebounds.
+            (GATHER, (24.0, 0.84), 30.0)
         } else if self.initial_pill_expand {
-            (24.0, 0.88, 28.0, 30.0)
+            ((16.5, 0.62), (28.0, 0.80), 30.0)
+        } else if self.width.goal > self.width.value {
+            (SPREAD, (24.0, 0.84), 30.0)
         } else {
-            (26.0, 1.0, 28.0, 30.0)
+            (GATHER, (24.0, 0.84), 30.0)
         };
-
-        let width_moving = self.width.advance_damped(dt_clamped, w_omega, w_zeta);
-        let height_moving = self.height.advance_critical(dt_clamped, h_omega);
+        let glide = |spring: &mut Spring, (omega, zeta): SpringTuning| {
+            spring.advance_damped(dt_clamped, omega, zeta) && spring.settle_pixels()
+        };
+        let width_moving = glide(&mut self.width, width);
+        let height_moving = glide(&mut self.height, height);
+        let slide_moving = glide(&mut self.x_offset, self.slide) | glide(&mut self.top_y, (16.0, 0.70));
         if self.initial_pill_expand && self.pill_hold == 0.0 && !width_moving {
             self.initial_pill_expand = false;
         }
@@ -1417,10 +1618,25 @@ impl Motion {
         }
         self.ws_dots
             .retain(|d| !d.exiting || d.presence.value > 0.01 || d.presence.velocity.abs() >= 0.05);
-        if let Some(active) = self.ws_dots.iter().find(|d| d.id == self.active_ws_id) {
-            self.active_dot_x.goal = active.slot_x.value;
+        if let Some(x) = self.ws_dots.iter().find(|d| d.id == self.active_ws_id).map(|d| d.slot_x.value) {
+            self.aim_dot(x);
         }
-        dots_moving |= self.active_dot_x.advance_critical(dt_clamped, 30.0);
+        dots_moving |= self.dot.advance(dt_clamped, 21.0, 12.5, 0.80);
+        dots_moving |= self.dot_lift.advance(dt_clamped, self.dot.speed(), 10.0, 120.0);
+
+        self.aim_press();
+        let press_moving = if self.press.goal > 0.5 {
+            self.press.advance_critical(dt_clamped, 34.0)
+        } else {
+            self.press.advance_damped(dt_clamped, 21.0, 0.42)
+        };
+        let speed = (self.width.velocity.abs())
+            .max(self.height.velocity.abs() * 0.8)
+            .max(self.top_y.velocity.abs() * 1.4)
+            .max(self.x_offset.velocity.abs() * 1.3);
+        let lens_moving = self.lift.advance(dt_clamped, speed, 45.0, 620.0)
+            | self.thumb.advance(dt_clamped, 19.0, 11.5, 0.80)
+            | self.thumb_lift.advance(dt_clamped, self.thumb.speed(), 0.15, 2.2);
 
         let handoff_omega = if self.handoff_content.goal < 0.5 {
             42.0
@@ -1428,14 +1644,18 @@ impl Motion {
             38.0
         };
         let mut moving = self.open.advance_critical(dt_clamped, 28.0)
-            | self.x_offset.advance_critical(dt_clamped, 26.0)
-            | self.top_y.advance_critical(dt_clamped, 26.0)
+            | slide_moving
             | width_moving
             | height_moving
+            | lens_moving
+            | press_moving
             | self.expand.advance_critical(dt_clamped, expand_omega)
             | dots_moving
             | self.ws_flash.advance_critical(dt_clamped, 32.0)
-            | self.caffeine_blend.advance_critical(dt_clamped, 28.0)
+            // Slow enough to follow the new state as it pours across the card.
+            | self.caffeine_blend.advance_critical(dt_clamped, 8.5)
+            | self.power_profile_thumb.advance_critical(dt_clamped, 38.0)
+            | self.power_profile_thumb_active.advance_critical(dt_clamped, 38.0)
             | self.handoff_content.advance_critical(dt_clamped, handoff_omega)
             | self.hover_focus.advance_critical(dt_clamped, 58.0)
             | self.power_focus.advance_critical(dt_clamped, 58.0)
@@ -1445,6 +1665,9 @@ impl Motion {
             | self.caffeine_focus.advance_critical(dt_clamped, 58.0)
             | self.notifications_focus.advance_critical(dt_clamped, 58.0)
             | self.clipboard_focus.advance_critical(dt_clamped, 58.0)
+            | self.power_profile_focus[0].advance_critical(dt_clamped, 58.0)
+            | self.power_profile_focus[1].advance_critical(dt_clamped, 58.0)
+            | self.power_profile_focus[2].advance_critical(dt_clamped, 58.0)
             | self.localsend_focus.advance_critical(dt_clamped, 58.0)
             | self.accept_focus.advance_critical(dt_clamped, 58.0)
             | self.reject_focus.advance_critical(dt_clamped, 58.0)
@@ -1538,6 +1761,33 @@ mod tests {
         assert!((m.pose().width - 84.0).abs() < 0.05);
         assert!((m.pose().height - PILL_HEIGHT).abs() < 0.05);
         assert!(m.ws_strip_visibility() < 0.01);
+    }
+
+    #[test]
+    fn reduced_motion_changes_state_without_moving_glass() {
+        let mut m = Motion::new(84.0, 178.0, &[1, 2, 3], 1, 1_000, false);
+        m.set_power_profile_index(Some(0), false);
+        let still = |m: &mut Motion| {
+            m.advance(1.0 / 144.0, false);
+            assert_eq!(m.lift(), 0.0);
+            assert_eq!(m.active_dot_glide().1, 0.0);
+            assert_eq!(m.power_profile_thumb_glide().2, 0.0);
+        };
+        m.set_expanded(true, false);
+        still(&mut m);
+        assert_eq!(m.pose().height, EXPANDED_HEIGHT);
+        m.set_workspace(&[1, 2, 3], 1, 3, true, false);
+        m.set_power_profile_index(Some(2), false);
+        still(&mut m);
+        assert_eq!(m.power_profile_thumb_glide().0, 2.0);
+        // Switching animations off midway stops what still moves.
+        m.set_expanded(false, true);
+        for _ in 0..12 {
+            m.advance(1.0 / 144.0, true);
+        }
+        assert!(m.lift() > 0.1);
+        still(&mut m);
+        assert_eq!(m.pose().height, PILL_HEIGHT);
     }
 
     #[test]
@@ -1769,5 +2019,35 @@ mod tests {
         // Once the workspace flash hold finishes, the shell restores the active 278px pill.
         settle(&mut m);
         assert!((m.pose().width - 278.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn power_profile_thumb_snaps_on_initial_show_and_glides_between_modes() {
+        let mut m = Motion::new(84.0, 178.0, &[1, 2], 1, 100, false);
+        assert_eq!(m.power_profile_thumb_alpha(), 0.0);
+
+        // First known profile snaps horizontally to index 1 and fades in without sliding from 0.
+        assert!(m.set_power_profile_index(Some(1), true));
+        assert!((m.power_profile_thumb_pos() - 1.0).abs() < 1e-6);
+        settle(&mut m);
+        assert!(m.power_profile_thumb_alpha() > 0.99);
+
+        // Switching to Performance (index 2) glides smoothly without overshoot.
+        assert!(m.set_power_profile_index(Some(2), true));
+        for _ in 0..4 {
+            m.advance(1.0 / 60.0, true);
+        }
+        let mid = m.power_profile_thumb_pos();
+        assert!(mid > 1.1 && mid < 1.98, "expected smooth glide: {mid}");
+
+        settle(&mut m);
+        assert!((m.power_profile_thumb_pos() - 2.0).abs() < 0.01);
+
+        // Hover spring animates and resets on ReCircles handoff.
+        assert!(m.set_hovered(true, Some(ControlId::PowerProfile(0)), true));
+        settle(&mut m);
+        assert!(m.control_focus(ControlId::PowerProfile(0)) > 0.99);
+        m.hide_for_recircles();
+        assert_eq!(m.control_focus(ControlId::PowerProfile(0)), 0.0);
     }
 }

@@ -17,10 +17,10 @@ use super::{
     draw_chevron, draw_text_optical_y, measure_text_width, Rect, CARD_GAP, INNER_W, ROW1_Y, ROW3_H,
     ROW3_Y, SIDE_PAD,
 };
-use crate::motion::{color, rounded_rect, ControlId, Material, Motion, EXPANDED_HEIGHT, MAX_TRAY_ITEMS};
+use crate::motion::{color, press_scale, rounded_rect, ControlId, Material, Motion, EXPANDED_HEIGHT, MAX_TRAY_ITEMS};
 use crate::tray::{DemoTrayKind, TrayItem, TrayMenuItem, TrayMenuPage, TrayStatus, TrayToggle};
 
-pub(super) const ROW4_Y: f64 = ROW3_Y + ROW3_H; // 358.0 (frameless footer starts directly below Row 3)
+pub(super) const ROW4_Y: f64 = ROW3_Y + ROW3_H; // 428.0 (frameless footer starts directly below Row 3)
 
 // Variation D: frameless centered bare icons below a subtle hairline divider, no "Tray" text.
 pub(super) const TRAY_COLS: usize = 8;
@@ -51,14 +51,49 @@ struct DisplayMenuEntry {
 }
 
 #[derive(Clone, Debug)]
-struct MenuStackEntry {
+pub(super) struct MenuStackEntry {
     page: TrayMenuPage,
+    heading: String,
     entries: Vec<DisplayMenuEntry>,
     scroll_page: usize,
+    /// Different for everything the menu has shown, so that a picture of it can be told apart.
+    pub serial: u32,
+    /// Middle of the tray icon or menu row that opened it, from the island's top left corner.
+    origin: (f64, f64),
+}
+
+/// One page of the menu giving way to another.
+struct PageTurn {
+    /// The page that leaves.
+    other: MenuStackEntry,
+    /// How far the upper of both pages covers the lower one.
+    front: Spring,
+    origin: (f64, f64),
+    /// Going back: the page that leaves flows back into where it came from.
+    back: bool,
+}
+
+/// Liquid front behind which a page of the menu covers the cards or another page.
+pub(super) struct MenuFront {
+    pub covered: f64,
+    pub origin: (f64, f64),
 }
 
 impl MenuStackEntry {
-    fn from_page(page: TrayMenuPage) -> Self {
+    /// Middle of the row that opens the submenu `id`, if this page shows it.
+    fn row_origin(&self, id: i32) -> Option<(f64, f64)> {
+        let index = self.entries.iter().position(|entry| entry.item.id == id)?;
+        let slot = index.checked_sub(self.scroll_page * MENU_PER_PAGE)?;
+        (slot < MENU_PER_PAGE).then(|| menu_row_rect(slot).center())
+    }
+
+    /// Rows on screen, as indices of the whole page.
+    pub fn visible_rows(&self) -> std::ops::Range<usize> {
+        let start = self.scroll_page * MENU_PER_PAGE;
+        start..(start + MENU_PER_PAGE).min(self.entries.len())
+    }
+
+    fn from_page(page: TrayMenuPage, submenu: bool, serial: u32, origin: (f64, f64)) -> Self {
         let mut entries = Vec::with_capacity(page.items.len());
         let mut pending_sep = false;
         for item in &page.items {
@@ -74,10 +109,18 @@ impl MenuStackEntry {
                 pending_sep = false;
             }
         }
+        let heading = if submenu {
+            format!("{} · {}", page.item_title, page.title)
+        } else {
+            page.title.clone()
+        };
         Self {
             page,
+            heading,
             entries,
             scroll_page: 0,
+            serial,
+            origin,
         }
     }
 }
@@ -88,6 +131,10 @@ pub(super) struct TrayPanel {
     menu_stack: Vec<MenuStackEntry>,
     last_menu: Option<MenuStackEntry>,
     pub menu_blend: Spring,
+    /// Middle of the tray icon that opened the menu.
+    menu_origin: (f64, f64),
+    turn: Option<PageTurn>,
+    serial: u32,
     pub error: Option<String>,
 }
 
@@ -110,19 +157,57 @@ impl TrayPanel {
     }
 
     pub fn open_menu_page(&mut self, page: TrayMenuPage, push_submenu: bool, animate: bool) {
-        let entry = MenuStackEntry::from_page(page);
-        if !push_submenu {
+        let submenu = push_submenu && self.menu_open();
+        let origin = if submenu {
+            self.menu_stack.last().and_then(|top| top.row_origin(page.parent_id))
+        } else if self.menu_blend.value > 0.05 {
+            // Still on its way out. Keep the front where it is.
+            Some(self.menu_origin)
+        } else {
+            let icon = self.items.iter().position(|item| item.service_id == page.service_id);
+            icon.and_then(|i| self.tile_rect(i)).map(Rect::center)
+        };
+        let origin = origin.unwrap_or((SIDE_PAD + INNER_W * 0.5, MENU_LIST_Y));
+        let serial = self.next_serial();
+        let entry = MenuStackEntry::from_page(page, submenu, serial, origin);
+        let before = self.menu_stack.last().cloned();
+        if !submenu {
             self.menu_stack.clear();
+            self.menu_origin = origin;
         }
         self.menu_stack.push(entry.clone());
         self.last_menu = Some(entry);
+        self.turn = None;
+        if let Some(other) = before.filter(|_| submenu && animate) {
+            self.turn_page(other, origin, false);
+        }
         self.menu_blend.retarget(1.0, animate);
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+
+    fn turn_page(&mut self, other: MenuStackEntry, origin: (f64, f64), back: bool) {
+        let goal = f64::from(!back);
+        self.turn = Some(PageTurn {
+            other,
+            front: Spring { value: 1.0 - goal, velocity: 0.0, goal },
+            origin,
+            back,
+        });
     }
 
     pub fn pop_menu(&mut self, animate: bool) {
         if self.menu_stack.len() > 1 {
-            self.menu_stack.pop();
+            let child = self.menu_stack.pop();
             self.last_menu = self.menu_stack.last().cloned();
+            self.turn = None;
+            if let Some(child) = child.filter(|_| animate) {
+                let origin = child.origin;
+                self.turn_page(child, origin, true);
+            }
         } else {
             self.close_menu(animate);
         }
@@ -133,21 +218,67 @@ impl TrayPanel {
             self.last_menu = Some(top.clone());
         }
         self.menu_stack.clear();
+        self.turn = None;
         self.menu_blend.retarget(0.0, animate);
     }
 
-    pub fn step_menu_page(&mut self, delta: isize) {
+    #[cfg(test)]
+    pub fn page_turning(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// Show the next or previous part of a long menu. Returns whether there is one.
+    pub fn step_menu_page(&mut self, delta: isize, animate: bool) -> bool {
+        let serial = self.next_serial();
+        let nav_y = menu_nav_y(self.expanded_height(false));
         let Some(top) = self.menu_stack.last_mut() else {
-            return;
+            return false;
         };
+        let button = if delta < 0 { ControlId::TrayMenuPrev } else { ControlId::TrayMenuNext };
+        let origin = menu_nav_buttons(top, nav_y)
+            .into_iter()
+            .find(|(id, _, _)| *id == button)
+            .map(|(_, rect, _)| rect.center());
         let max_page = top.entries.len().saturating_sub(1) / MENU_PER_PAGE;
         let next = if delta < 0 {
             top.scroll_page.saturating_sub(delta.unsigned_abs())
         } else {
             (top.scroll_page + delta as usize).min(max_page)
         };
+        if next == top.scroll_page {
+            return false;
+        }
+        let other = top.clone();
         top.scroll_page = next;
+        top.serial = serial;
         self.last_menu = Some(top.clone());
+        self.turn = None;
+        if let Some(origin) = origin.filter(|_| animate) {
+            self.turn_page(other, origin, false);
+        }
+        true
+    }
+
+    /// The page the menu shows, or showed last while it closes.
+    pub fn shown_menu(&self) -> Option<&MenuStackEntry> {
+        self.menu_stack.last().or(self.last_menu.as_ref())
+    }
+
+    /// The front between the cards and the menu.
+    pub fn menu_front(&self) -> MenuFront {
+        MenuFront {
+            covered: self.menu_blend.value.clamp(0.0, 1.0),
+            origin: self.menu_origin,
+        }
+    }
+
+    /// While pages change: the lower and the upper one, and the front between them.
+    pub fn page_front(&self) -> Option<(&MenuStackEntry, &MenuStackEntry, MenuFront)> {
+        let turn = self.turn.as_ref()?;
+        let shown = self.shown_menu()?;
+        let (below, above) = if turn.back { (shown, &turn.other) } else { (&turn.other, shown) };
+        let covered = turn.front.value.clamp(0.0, 1.0);
+        Some((below, above, MenuFront { covered, origin: turn.origin }))
     }
 
     pub fn current_menu_item(&self, entry_index: usize) -> Option<(&TrayMenuPage, &TrayMenuItem)> {
@@ -159,9 +290,20 @@ impl TrayPanel {
     pub fn advance(&mut self, dt: f64, animate: bool) -> bool {
         if !animate {
             self.menu_blend.snap(self.menu_blend.goal);
+            self.turn = None;
             return false;
         }
-        self.menu_blend.advance_critical(dt, 32.0)
+        // Slow enough to follow the front, quicker on the way back.
+        let pace = |goal: f64| if goal > 0.5 { 15.0 } else { 19.0 };
+        let mut moving = self.menu_blend.advance_critical(dt, pace(self.menu_blend.goal));
+        if let Some(turn) = &mut self.turn {
+            let front = &mut turn.front;
+            moving = true;
+            if !front.advance_critical(dt, pace(front.goal)) || (front.value - front.goal).abs() < 0.004 {
+                self.turn = None;
+            }
+        }
+        moving
     }
 
     pub fn strip_rect(&self) -> Option<Rect> {
@@ -358,8 +500,8 @@ pub(super) fn draw_strip(
         let tile = tray_tile_rect(rect, count, idx);
         let id = ControlId::TrayItem(idx);
         let hover = motion.control_focus(id);
-        let pressed = motion.active_pressed(id);
-        draw_tray_tile(cr, tile, item, hover, pressed, palette, material, font_family, alpha)?;
+        let press = motion.press_depth(id);
+        draw_tray_tile(cr, tile, item, hover, press, palette, material, font_family, alpha)?;
     }
 
     // Only surface transient errors inline below the icons; zero text at rest.
@@ -392,7 +534,7 @@ fn draw_tray_tile(
     rect: Rect,
     item: &TrayItem,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     material: Material,
     font_family: &str,
@@ -402,9 +544,9 @@ fn draw_tray_tile(
     let attention = item.status == TrayStatus::NeedsAttention;
 
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.93, 0.93);
+        cr.scale(press_scale(0.93, press), press_scale(0.93, press));
         cr.translate(-cx, -cy);
     }
 
@@ -487,6 +629,7 @@ pub(super) fn draw_menu(
     shell_left: f64,
     shell_top: f64,
     panel: &TrayPanel,
+    entry: &MenuStackEntry,
     motion: &Motion,
     palette: &Palette,
     material: Material,
@@ -496,9 +639,6 @@ pub(super) fn draw_menu(
     if alpha <= 0.004 {
         return Ok(());
     }
-    let Some(entry) = panel.menu_stack.last().or(panel.last_menu.as_ref()) else {
-        return Ok(());
-    };
     let shift = |r: Rect| Rect {
         x: shell_left + r.x,
         y: shell_top + r.y,
@@ -507,11 +647,6 @@ pub(super) fn draw_menu(
     };
 
     // Plain left-aligned header matching transfer::draw_devices, with inline error or page count.
-    let heading = if panel.menu_stack.len() > 1 {
-        format!("{} · {}", entry.page.item_title, entry.page.title)
-    } else {
-        entry.page.title.clone()
-    };
     let header_cy = shell_top + ROW1_Y + MENU_HEADER_H * 0.5;
     let total_pages = entry.entries.len().div_ceil(MENU_PER_PAGE).max(1);
     let right_meta: Option<(String, Rgb, Weight, bool)> = if let Some(err) = panel.error.as_deref()
@@ -555,7 +690,7 @@ pub(super) fn draw_menu(
         font_family,
         12.5,
         Weight::Semibold,
-        &heading,
+        &entry.heading,
         shell_left + SIDE_PAD + 2.0,
         header_cy,
         (INNER_W - 4.0 - right_w).max(24.0),
@@ -634,13 +769,13 @@ pub(super) fn draw_menu(
             } else {
                 0.0
             };
-            let pressed = row.item.enabled && motion.active_pressed(id);
+            let press = if row.item.enabled { motion.press_depth(id) } else { 0.0 };
             let (cx, cy) = rect.center();
 
             cr.save()?;
-            if pressed {
+            if press != 0.0 {
                 cr.translate(cx, cy);
-                cr.scale(0.97, 0.97);
+                cr.scale(press_scale(0.97, press), press_scale(0.97, press));
                 cr.translate(-cx, -cy);
             }
 
@@ -800,12 +935,12 @@ fn draw_menu_nav_button(
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let hover = motion.control_focus(id);
-    let pressed = motion.active_pressed(id);
+    let press = motion.press_depth(id);
     let (cx, cy) = r.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.96, 0.96);
+        cr.scale(press_scale(0.96, press), press_scale(0.96, press));
         cr.translate(-cx, -cy);
     }
     rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0);
@@ -1140,8 +1275,8 @@ mod tests {
     fn renders_tray_strip_and_tray_menu_cleanly() {
         use super::super::{
             compute_clock_pill_width, compute_ws_pill_width, configure_crisp_context,
-            draw_bento_body, draw_header, measure_clock_only_width, measure_text_width,
-            measure_ws_label_width, IslandData, StatusPanel, TransferPanel,
+            draw_header, measure_clock_only_width, measure_text_width,
+            measure_ws_label_width, Cards, Changes, Frame, IslandData, StatusPanel, TransferPanel,
         };
         use crate::hyprland::WorkspaceState;
         use crate::motion::EXPANDED_WIDTH;
@@ -1183,7 +1318,9 @@ mod tests {
                 transfer: TransferPanel::default(),
                 status: StatusPanel::default(),
                 tray: tray_panel,
+                charge: reko_lib::silk_progress::SilkMotion::at(0.78),
                 inline_error: None,
+                changes: Changes::default(),
             };
             let mut motion = Motion::new(clock_pill_w, ws_pill_w, &[1, 2, 3, 4], 2, 1_000, false);
             motion.set_expanded_height(target_h, false);
@@ -1208,10 +1345,18 @@ mod tests {
                     font, 1.0,
                 )
                 .unwrap();
-                draw_bento_body(
-                    &cr, left, pose.top_y, &data, &motion, &palette, material, font, 1.0,
-                )
-                .unwrap();
+                let frame = Frame {
+                    scale,
+                    screen_center_x: cx,
+                    data: &data,
+                    motion: &motion,
+                    pinned: false,
+                    palette: &palette,
+                    material,
+                    font,
+                };
+                cr.translate(left, pose.top_y);
+                frame.paint_body(&cr, 1.0, &mut Cards::default()).unwrap();
             }
             surf.flush();
             let stride = surf.stride() as usize;

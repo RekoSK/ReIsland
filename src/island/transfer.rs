@@ -10,7 +10,7 @@ const ACTION_H: f64 = 30.0;
 const ACTION_GAP: f64 = 6.0;
 const ACTION_PAD_RIGHT: f64 = 10.0;
 
-const DEVICES_BOTTOM: f64 = ROW3_Y + ROW3_H; // 358.0 (matches Bento grid 14px bottom inset)
+const DEVICES_BOTTOM: f64 = ROW3_Y + ROW3_H; // 428.0 (matches Bento grid 14px bottom inset)
 const DEVICES_HEADER_H: f64 = 28.0;
 const DEVICES_LIST_Y: f64 = ROW1_Y + DEVICES_HEADER_H + CARD_GAP; // 90.0
 const DEVICES_NAV_H: f64 = 38.0;
@@ -337,12 +337,12 @@ fn draw_action_pill(
     a: f64,
 ) -> Result<(), cairo::Error> {
     let hover = motion.control_focus(id);
-    let pressed = motion.active_pressed(id);
+    let press = motion.press_depth(id);
     let (cx, cy) = r.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.95, 0.95);
+        cr.scale(press_scale(0.95, press), press_scale(0.95, press));
         cr.translate(-cx, -cy);
     }
     draw_bento_surface(
@@ -387,12 +387,12 @@ fn draw_nav_button(
     a: f64,
 ) -> Result<(), cairo::Error> {
     let hover = motion.control_focus(id);
-    let pressed = motion.active_pressed(id);
+    let press = motion.press_depth(id);
     let (cx, cy) = r.center();
     cr.save()?;
-    if pressed {
+    if press != 0.0 {
         cr.translate(cx, cy);
-        cr.scale(0.96, 0.96);
+        cr.scale(press_scale(0.96, press), press_scale(0.96, press));
         cr.translate(-cx, -cy);
     }
     draw_bento_surface(cr, r, 14.0, hover, None, p, m, a)?;
@@ -443,7 +443,7 @@ pub(super) fn draw_row(
             false,
             p.accent_action,
             motion.control_focus(ControlId::LocalSend),
-            motion.active_pressed(ControlId::LocalSend),
+            motion.press_depth(ControlId::LocalSend),
             p,
             m,
             font,
@@ -645,13 +645,13 @@ pub(super) fn draw_devices(
         {
             let id = ControlId::Recipient(i);
             let hover = motion.control_focus(id);
-            let pressed = motion.active_pressed(id);
+            let press = motion.press_depth(id);
             let rect = shift(peer_row_rect(slot));
             let (cx, cy) = rect.center();
             cr.save()?;
-            if pressed {
+            if press != 0.0 {
                 cr.translate(cx, cy);
-                cr.scale(0.97, 0.97);
+                cr.scale(press_scale(0.97, press), press_scale(0.97, press));
                 cr.translate(-cx, -cy);
             }
             draw_bento_surface(cr, rect, 14.0, hover, None, p, m, a)?;
